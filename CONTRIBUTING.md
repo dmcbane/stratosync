@@ -2,7 +2,7 @@
 
 ## Prerequisites
 
-- **Rust 1.80+** — `rustup update stable`
+- **Rust 1.85+** — `rustup update stable`
 - **rclone** — `https://rclone.org/install/`
 - **libfuse3-dev** — `sudo apt install libfuse3-dev` (Debian/Ubuntu)
 - **FUSE kernel module** — `sudo modprobe fuse` (usually already loaded)
@@ -119,13 +119,7 @@ walkthrough including the recovery path for botched releases:
 
 ## Dependency version notes
 
-This project deliberately pins some versions for Rust 1.75 compatibility in CI:
-
-```toml
-clap     = "=4.5.57"   # 4.6+ pulls clap_lex 1.x which requires edition2024
-toml     = "=0.7.2"    # 0.8+ pulls toml_edit 0.21+ → indexmap 2.12+ → Rust 1.82
-toml_edit = "=0.19.9"  # forces indexmap 1.x, compatible with Rust 1.63+
-fuser    = "0.14"      # 0.15+ pulls clap as non-dev dep → same chain as above
-```
-
-On Rust 1.85+ (current stable), remove all pins and use latest versions.
+The minimum supported Rust version is **1.85**, and `install.sh` enforces it.
+There are no exact-version pins. Add new dependencies at their latest minor
+release, and bump the minimum Rust version explicitly if one needs a newer
+toolchain.

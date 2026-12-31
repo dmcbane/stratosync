@@ -221,6 +221,30 @@ CREATE TABLE xattr_store (
 );
 ```
 
+### `mount_health`
+
+Persistent transfer-health counters, at most one row per mount. The daemon
+upserts it whenever a hydration or upload fails or recovers; the dashboard,
+system tray, and Prometheus endpoint all surface it.
+
+```sql
+CREATE TABLE mount_health (
+    mount_id                       INTEGER PRIMARY KEY REFERENCES mounts(id) ON DELETE CASCADE,
+    consecutive_hydration_failures INTEGER NOT NULL DEFAULT 0,
+    last_hydration_error           TEXT,
+    last_hydration_failure_unix    INTEGER,
+    -- added by migration 0009
+    consecutive_upload_failures    INTEGER NOT NULL DEFAULT 0,
+    last_upload_error              TEXT,
+    last_upload_failure_unix       INTEGER
+);
+```
+
+The hydration and upload sides are independent. A success resets only its own
+`consecutive_*` counter to 0 and leaves the matching `last_*` columns in place,
+so the most recent error stays visible after recovery. A mount with no row is
+healthy.
+
 ### `schema_migrations`
 
 ```sql
@@ -296,6 +320,12 @@ Current migrations (each opens a per-mount DB):
 | 0003 | `0003_poll_generation.sql` | `file_index.poll_generation` column + index for the stale-entry sweep |
 | 0004 | `0004_base_versions.sql` | `base_versions` table for 3-way merge bases |
 | 0005 | `0005_version_history.sql` | `version_history` table for Phase 5 file versioning |
+| 0006 | `0006_dedupe_file_index.sql` | Removes duplicate `file_index` rows; unique index on parent + name |
+| 0007 | `0007_mount_health.sql` | `mount_health` table with hydration-failure counters |
+| 0008 | `0008_remote_item_id.sql` | `file_index.remote_item_id` column + partial unique index for rename detection |
+| 0009 | `0009_mount_health_upload.sql` | Upload-failure columns on `mount_health` |
+| 0010 | `0010_file_cache_path_invariant.sql` | Resets `cached`/`dirty`/`uploading` file rows with no `cache_path`; triggers that reject new ones |
+| 0011 | `0011_clear_stale_upload_health.sql` | Clears `mount_health` upload failures left by the pre-0010 bug |
 
 Migrations must be idempotent and forward-only (no down migrations for
 production use).

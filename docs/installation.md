@@ -8,7 +8,7 @@ This guide takes you from a clean Linux system to a mounted cloud drive. If you 
 |-------------|-----|----------------|
 | **Linux with FUSE3** | The daemon mounts via FUSE3. | `sudo apt install fuse3` (Debian/Ubuntu) or `sudo dnf install fuse3` (Fedora) |
 | **rclone** | Backend for every cloud provider. | [rclone.org/install](https://rclone.org/install/) |
-| **Rust 1.80+** | Only required if building from source. | `rustup update stable` |
+| **Rust 1.85+** | Only required if building from source. | `rustup update stable` |
 | **libfuse3-dev** | Only required if building from source. | `sudo apt install libfuse3-dev` (Debian/Ubuntu) or `sudo dnf install fuse3-devel` (Fedora) |
 
 Stratosync ships pre-built packages for **x86_64** and **ARM64** Linux. If you're on one of those, prefer the package install; the source path is for unsupported platforms or development.
@@ -93,8 +93,9 @@ install -m 755 target/release/stratosync-tray  ~/.local/bin/    # optional: syst
 ### Optional: file-manager integrations
 
 `install.sh` and the prebuilt packages drop the right files for each
-desktop's file manager. **Emblem support** is GTK-only today; **context-
-menu actions** (Pin, Unpin, Resolve conflict) are available everywhere.
+desktop's file manager. **Emblems** are available on Nautilus, Nemo, Caja,
+and Dolphin / Konqueror (via a separate overlay plugin); **context-menu
+actions** (Pin, Unpin, Resolve conflict) are available everywhere.
 
 | File manager | Desktop | Emblems | Actions | Loader needed |
 |--------------|---------|:-------:|:-------:|---------------|

@@ -41,7 +41,7 @@ mkdir ~/GoogleDrive/NewFolder
 
 ## CLI reference
 
-The CLI binary is `stratosync`. The daemon is a separate binary `stratosyncd`. There is no `stratosync init` or `stratosync daemon` subcommand.
+The CLI binary is `stratosync`. The daemon is a separate binary `stratosyncd`. There is no `stratosync init` subcommand. `stratosync daemon` does not run the daemon in-process; it wraps `systemctl --user` / `journalctl` for the `stratosyncd` user service (see [Systemd operations](#systemd-operations)).
 
 ```text
 stratosync status                       Sync status across all mounts
@@ -54,6 +54,7 @@ stratosync conflicts [SUB]              List/resolve conflict files
 stratosync versions list <path>         List recorded file versions
 stratosync versions restore <path> --index N
                                         Restore a recorded version
+stratosync daemon <action>              Control the stratosyncd user service
 stratosync completion                   Print shell-completion setup
 ```
 
