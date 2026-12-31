@@ -4,6 +4,14 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.27] - 2026-12-31
+
+### Fixed
+
+- **`install.sh` skipped the Nautilus, Nemo and Caja extensions** when a
+  Python virtualenv was active, saying the bindings were not found. It now
+  looks for them with the system Python, which is what the file managers use.
+
 ## [0.13.0-beta.26] - 2026-12-31
 
 ### Fixed

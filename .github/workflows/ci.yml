@@ -61,3 +61,6 @@ jobs:
 
       - name: Test PKGBUILD pkgver
         run: bash contrib/packaging/aur/test_pkgver.sh
+
+      - name: Check install.sh finds file-manager bindings
+        run: bash tests/install-fm-extension.sh

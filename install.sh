@@ -157,6 +157,12 @@ fi
 # packages are not errors — that desktop is simply skipped.
 COMMON_SRC="${REPO_DIR}/contrib/file-managers/common/stratosync_fm_common.py"
 
+# File managers load extensions with the system Python, so look for the
+# bindings there. `python3` on PATH may be a virtualenv, pyenv or conda one,
+# which can't see distro packages. Override with STRATOSYNC_PYTHON.
+FM_PYTHON="${STRATOSYNC_PYTHON:-/usr/bin/python3}"
+[[ -x "$FM_PYTHON" ]] || FM_PYTHON=python3
+
 install_fm_extension() {
     local fm_name="$1"          # "nautilus" | "nemo" | "caja"
     local gi_module="$2"        # "Nautilus" | "Nemo" | "Caja"
@@ -170,7 +176,7 @@ install_fm_extension() {
 
     local found=0
     for v in $versions; do
-        if python3 -c "import gi; gi.require_version('${gi_module}','${v}')" \
+        if "$FM_PYTHON" -c "import gi; gi.require_version('${gi_module}','${v}')" \
                 2>/dev/null; then
             found=1
             break
