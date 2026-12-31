@@ -17,6 +17,9 @@ optdepends=(
 )
 provides=('stratosync')
 conflicts=('stratosync')
+# makepkg's default -flto turns the bundled SQLite C objects into LTO
+# bitcode that rustc's linker can't read (undefined sqlite3_* symbols).
+options=('!lto')
 source=("git+https://github.com/dmcbane/stratosync.git")
 sha256sums=('SKIP')
 

@@ -11,6 +11,8 @@ All notable changes to this project will be documented in this file.
   `.deb` installed will see one downgrade warning on the next install.
 - **Arch install instructions** pointed at an AUR package that doesn't
   exist. They now build from the `PKGBUILD` in this repository.
+- **The Arch package failed to link** (undefined `sqlite3_*` symbols)
+  because makepkg enables LTO by default. The `PKGBUILD` turns it off.
 
 ### Changed
 - `Cargo.toml` declares Rust 1.85 as the minimum, and CI checks it.
