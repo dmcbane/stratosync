@@ -191,3 +191,14 @@ exit 0
     let res = run_download(body).await;
     assert!(res.is_ok(), "finalizing transfer must not be killed, got {res:?}");
 }
+
+/// rclone prints a folder only once it has read all of it, so listing a huge
+/// one is silent for longer than any healthy transfer.
+#[tokio::test]
+async fn full_listing_may_be_silent_longer_than_a_transfer() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_fake_rclone(tmp.path(), "#!/usr/bin/env bash\nsleep 3\necho '[]'\n");
+    let be = RcloneBackend::with_binary("fake:/", &script)
+        .with_stall_timeout(Duration::from_secs(1));
+    assert!(be.list_recursive("/").await.expect("not a stall").is_empty());
+}

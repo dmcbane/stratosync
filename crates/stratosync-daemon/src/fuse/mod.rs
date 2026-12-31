@@ -247,10 +247,37 @@ pub struct Hydrator {
     pub slots:       Arc<tokio::sync::Semaphore>,
     /// First pause between tries of a failed download; doubles each time.
     pub retry_pause: std::time::Duration,
+    pub kernel: KernelCache,
 }
 
 /// Tries per download for temporary failures.
 const DOWNLOAD_TRIES: u32 = 5;
+
+/// Lets the poller tell the kernel what is outdated, while mounted.
+#[derive(Clone, Default)]
+pub struct KernelCache(Arc<std::sync::RwLock<Option<fuser::Notifier>>>);
+
+impl KernelCache {
+    fn set(&self, n: Option<fuser::Notifier>) {
+        *self.0.write().unwrap_or_else(|e| e.into_inner()) = n;
+    }
+
+    /// Blocks until the kernel has done it, so never call it from a FUSE
+    /// callback: the kernel may be waiting for that one.
+    pub fn forget(&self, stale: Vec<crate::sync::poller::Stale>) {
+        let Some(n) = self.0.read().unwrap_or_else(|e| e.into_inner()).clone() else { return };
+        for (inode, name) in stale {
+            let r = match &name {
+                Some(name) => n.inval_entry(inode, OsStr::new(name)),
+                None       => n.inval_inode(inode, 0, 0),
+            };
+            // Not found: the kernel had not cached it.
+            if let Err(e) = r.or_else(|e| if e.raw_os_error() == Some(libc::ENOENT) { Ok(()) } else { Err(e) }) {
+                warn!(inode, ?name, "the kernel may show outdated content for a while: {e}");
+            }
+        }
+    }
+}
 
 impl Hydrator {
     /// Start downloading in the background, unless that is already under
@@ -1362,6 +1389,7 @@ pub fn mount(
     std::fs::create_dir_all(&partial_dir)?;
     // Restrict partial dir to owner-only (prevents symlink attacks by other users)
     std::fs::set_permissions(&partial_dir, std::fs::Permissions::from_mode(0o700))?;
+    let kernel = hydrator.kernel.clone();
     clear_dead_mount(mount_path);
     std::fs::create_dir_all(mount_path)
         .with_context(|| format!("create mount point {mount_path:?}"))?;
@@ -1392,7 +1420,10 @@ pub fn mount(
     // Dolphin won't show new entries until the user re-enters the folder.
     let mut session = fuser::Session::new(fs, mount_path, &opts)?;
     let _ = notifier_slot.set(session.notifier());
-    session.run()?;
+    kernel.set(Some(session.notifier()));
+    let result = session.run();
+    kernel.set(None);
+    result?;
     Ok(())
 }
 
@@ -1455,7 +1486,7 @@ mod hydrate_tests {
         waiters: &HydrationWaiters, tracker: &HydrationTracker, entry: &FileEntry,
         base: &Arc<BaseStore>, sync: &Arc<SyncConfig>,
     ) -> Result<(), SyncError> {
-        let h = Hydrator {
+        let h = Hydrator { kernel: Default::default(),
             db: Arc::clone(db), backend: Arc::clone(backend), cache_dir: cache_dir.to_path_buf(),
             waiters: Arc::clone(waiters), tracker: tracker.clone(),
             base_store: Arc::clone(base), sync_config: Arc::clone(sync), open: Arc::default(),

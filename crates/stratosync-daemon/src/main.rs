@@ -289,6 +289,9 @@ async fn main() -> Result<()> {
             mount_cfg.version_retention,
             cache_dir.clone(),
         );
+        let kernel = fuse::KernelCache::default();
+        let kernel_c = kernel.clone();
+        let poller = poller.on_stale(Arc::new(move |stale| kernel_c.forget(stale)));
         let poller_state = poller.state_handle();
         let poller_mount = mount_cfg.name.clone();
         tokio::spawn(async move {
@@ -326,7 +329,7 @@ async fn main() -> Result<()> {
             db: Arc::clone(&db), backend: Arc::clone(&backend), cache_dir,
             waiters: Arc::clone(&hydration_waiters), tracker: hydration_tracker.clone(),
             base_store: Arc::clone(&base_store), sync_config: Arc::clone(&sync_config),
-            open: open_table,
+            open: open_table, kernel,
             slots: Arc::new(tokio::sync::Semaphore::new(cfg.daemon.sync.max_hydration_concurrent.max(1))),
             retry_pause: std::time::Duration::from_secs(2),
         };

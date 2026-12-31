@@ -41,6 +41,10 @@ async fn remove_local_copy(path: &std::path::Path) {
     }
 }
 
+/// What the kernel must look up again: an inode, or a name inside a folder.
+pub type Stale = (Inode, Option<String>);
+pub type Forget = Arc<dyn Fn(Vec<Stale>) + Send + Sync>;
+
 pub struct RemotePoller {
     mount_id:      u32,
     db:            Arc<StateDb>,
@@ -59,6 +63,7 @@ pub struct RemotePoller {
     /// header-cache files when the poller detects a remote change.
     cache_dir:     std::path::PathBuf,
     listing:       Mutex<FullListing>,
+    forget:        Forget,
 }
 
 impl RemotePoller {
@@ -83,7 +88,29 @@ impl RemotePoller {
             mount_id, db, backend, poll_interval, state, ignore,
             base_store, version_max_size, version_retention, cache_dir,
             listing: Default::default(),
+            forget: Arc::new(|_| {}),
         }
+    }
+
+    /// Call this with everything the kernel may have cached that a change in
+    /// the cloud made outdated. Otherwise it keeps serving the old state for
+    /// a while, including names that lead to entries we no longer have.
+    pub fn on_stale(mut self, forget: Forget) -> Self {
+        self.forget = forget;
+        self
+    }
+
+    async fn forget(&self, stale: Vec<Stale>) -> Result<()> {
+        if stale.is_empty() { return Ok(()); }
+        let forget = Arc::clone(&self.forget);
+        Ok(tokio::task::spawn_blocking(move || forget(stale)).await?)
+    }
+
+    /// A path as the kernel knows it: a name in a folder.
+    async fn kernel_entry(&self, path: &str) -> Result<Vec<Stale>> {
+        let (dir, name) = path.rsplit_once('/').unwrap_or(("/", path));
+        Ok(self.db.get_by_remote_path(self.mount_id, dir).await?
+            .map_or(vec![], |d| vec![(d.inode, None), (d.inode, Some(name.to_owned()))]))
     }
 
     /// Expose a handle to the live poller state so the IPC server can
@@ -343,6 +370,15 @@ impl RemotePoller {
             .map(|(path, snap)| (path.clone(), snap.inode))
             .collect();
 
+        let old_paths: HashMap<&str, &str> = db_snapshot.iter()
+            .filter_map(|(path, snap)| Some((snap.item_id.as_deref()?, path.as_str()))).collect();
+        let entry = |known: &HashMap<String, Inode>, path: &str| -> Vec<Stale> {
+            let (dir, name) = path.rsplit_once('/').unwrap_or(("", path));
+            let dir = if dir.is_empty() { Some(FUSE_ROOT_INODE) } else { known.get(dir).copied() };
+            dir.map_or(vec![], |d| vec![(d, None), (d, Some(name.to_owned()))])
+        };
+        let mut stale: Vec<Stale> = Vec::new();
+
         for meta in &to_upsert {
             let kind = if meta.is_dir { FileKind::Directory } else { FileKind::File };
 
@@ -382,7 +418,13 @@ impl RemotePoller {
             // through to a range download).
             crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
 
-            path_to_inode.insert(meta.path.clone(), inode);
+            if let Some(old) = meta.item_id.as_deref().and_then(|id| old_paths.get(id)).filter(|p| **p != meta.path) {
+                stale.extend(entry(&path_to_inode, old));
+            }
+            if path_to_inode.insert(meta.path.clone(), inode) != Some(inode) {
+                stale.extend(entry(&path_to_inode, &meta.path));
+            }
+            stale.push((inode, None));
         }
 
         // Bump generation for unchanged entries (single transaction)
@@ -392,6 +434,8 @@ impl RemotePoller {
         let deleted = self.db.delete_stale_entries_before(
             self.mount_id, generation, listing_started,
         ).await?;
+        for (_, path, _) in &deleted { stale.extend(entry(&path_to_inode, path)); }
+        self.forget(stale).await?;
         if !deleted.is_empty() {
             for &(inode, ref path, ref cache_path) in &deleted {
                 info!(inode, path = %path, "remote deletion detected");
@@ -536,11 +580,19 @@ impl RemotePoller {
                         },
                     };
 
+                    // What is there now, and where we have this item now.
+                    let there = self.db.get_by_remote_path(self.mount_id, &meta.path).await?;
+                    let unchanged = there.as_ref().is_some_and(|e| e.etag == meta.etag && e.size == meta.size);
+                    let there_inode = there.as_ref().map(|e| e.inode);
+                    let mut stale = match self.db.find_deleted_remote(self.mount_id, "", meta.item_id.as_deref()).await? {
+                        Some(old) if old.path != meta.path => self.kernel_entry(&old.path).await?,
+                        _ => vec![],
+                    };
+
                     // Versioning: snapshot pre-replace content if the
                     // existing entry was cached (same logic as full poll).
                     if self.version_retention > 0 {
-                        let entry = self.db.get_by_remote_path(self.mount_id, &meta.path).await?;
-                        if let Some(entry) = entry.filter(|e| e.status == SyncStatus::Cached) {
+                        if let Some(entry) = there.filter(|e| e.status == SyncStatus::Cached) {
                             if let Some(cp) = entry.cache_path.as_deref() {
                                 if let Err(e) = super::versioning::capture(
                                     &self.db, &self.base_store,
@@ -584,6 +636,10 @@ impl RemotePoller {
                         Err(e) => return Err(e),
                     };
 
+                    if there_inode != Some(inode) { stale.extend(self.kernel_entry(&meta.path).await?); }
+                    if !unchanged { stale.push((inode, None)); }
+                    self.forget(stale).await?;
+
                     // Drop any cached header — content may have changed.
                     crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
 
@@ -624,7 +680,10 @@ impl RemotePoller {
                             Err(e) => return Err(anyhow::anyhow!("checking deletion of {:?}: {e}", row.path)),
                         }
                     }
-                    for (inode, path, cache_path) in self.db.remove_remote_tree(row.inode).await? {
+                    let stale = self.kernel_entry(&row.path).await?;
+                    let removed = self.db.remove_remote_tree(row.inode).await?;
+                    self.forget(stale).await?;
+                    for (inode, path, cache_path) in removed {
                         info!(inode, path = %path, "remote deletion detected (delta)");
                         if let Some(cp) = cache_path {
                             remove_local_copy(&cp).await;
@@ -649,7 +708,10 @@ impl RemotePoller {
                 self.db.relist_parent(self.mount_id, path).await?;
                 // It is no longer where we had it.
                 if let Some(row) = self.db.find_deleted_remote(self.mount_id, "", meta.item_id.as_deref()).await? {
-                    for (_, _, cache_path) in self.db.remove_remote_tree(row.inode).await? {
+                    let stale = self.kernel_entry(&row.path).await?;
+                    let removed = self.db.remove_remote_tree(row.inode).await?;
+                    self.forget(stale).await?;
+                    for (_, _, cache_path) in removed {
                         if let Some(cp) = cache_path { remove_local_copy(&cp).await; }
                     }
                 }
@@ -1275,6 +1337,49 @@ mod tests {
             assert_eq!(paths(&db, mid).await, want, "{status:?}");
             let a = db.get_by_remote_path(mid, "a").await.unwrap().unwrap();
             assert_eq!((a.inode, a.parent), (b, FUSE_ROOT_INODE));
+        }
+    }
+
+    /// The kernel must not keep names that lead to rows we no longer have.
+    #[tokio::test]
+    async fn kernel_is_told_what_changed_in_the_cloud() {
+        for full in [false, true] {
+            let (db, mid, backend, p) = delta_setup().await;
+            let told: Arc<std::sync::Mutex<Vec<Stale>>> = Default::default();
+            let log = Arc::clone(&told);
+            let p = p.on_stale(Arc::new(move |s| log.lock().unwrap().extend(s)));
+            let had = |i: Inode, n: Option<&str>| told.lock().unwrap().contains(&(i, n.map(str::to_owned)));
+            backend.push_change(modified("deep", "D", true));
+            backend.push_change(modified("gone", "G", false));
+            backend.push_change(modified("edited", "E", false));
+            backend.push_change(modified("same", "S", false));
+            p.poll_once_delta().await.unwrap();
+            // Found by a listing before its rename was reported.
+            db.upsert_remote_file_by_id_or_path(mid, FUSE_ROOT_INODE, "shallow", "shallow", FileKind::Directory,
+                0, SystemTime::now(), None, None, 0).await.unwrap();
+            let inode = |path: &'static str| { let db = Arc::clone(&db); async move {
+                db.get_by_remote_path(mid, path).await.unwrap().unwrap().inode } };
+            let (edited, same) = (inode("edited").await, inode("same").await);
+            told.lock().unwrap().clear();
+
+            if full {
+                let list = [("shallow", "D"), ("edited", "E"), ("same", "S")];
+                for (path, id) in list { backend.seed_file_with_id(path, b"longer than before", Some(id)); }
+                let row = db.get_by_remote_path(mid, "same").await.unwrap().unwrap();
+                backend.set_etag_and_size("same", row.etag, row.size);
+                p.poll_once().await.unwrap();
+            } else {
+                backend.push_change(modified("shallow", "D", true));
+                backend.push_change(deleted("", "G"));
+                let RemoteChange::Modified { mut meta, old_etag } = modified("edited", "E", false) else { panic!() };
+                meta.etag = Some("new".into());
+                backend.push_change(RemoteChange::Modified { meta, old_etag });
+                backend.push_change(modified("same", "S", false));
+                p.poll_once_delta().await.unwrap();
+            }
+            for name in ["deep", "shallow", "gone"] { assert!(had(FUSE_ROOT_INODE, Some(name)), "{name}, full={full}"); }
+            assert!(had(FUSE_ROOT_INODE, None) && had(edited, None), "full={full}");
+            assert!(!had(same, None) && !had(FUSE_ROOT_INODE, Some("same")), "full={full}");
         }
     }
 }

@@ -21,3 +21,14 @@ for a full listing, which stays due until one succeeds.
 
 **Lessons:** Test a provider's parser against its real replies. A skipped item
 combined with an advancing token is data loss, never "skip and carry on".
+
+**Follow-up (beta.25):** Two more faults showed up only on real accounts.
+
+- The listing was still stopped, now as "stalled": rclone prints a folder only
+  once it has read all of it, so silence is not a stall there.
+- Once changes did arrive, a renamed folder could answer "No such file" for a
+  while. A listing had found the new name first, then the change moved the old
+  row there and deleted the listed one, but the kernel had cached its inode.
+  Any change to rows made outside a FUSE callback must be passed on to the
+  kernel (`KernelCache::forget`), never from inside a callback: it can block
+  until that callback is answered.

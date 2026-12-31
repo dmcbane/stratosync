@@ -530,6 +530,16 @@ impl RcloneBackend {
         args: &[&str],
         progress: tokio::sync::mpsc::Sender<u64>,
     ) -> Result<Vec<u8>, SyncError> {
+        self.run_watched(args, progress, self.stall_timeout).await
+    }
+
+    /// `run_with_progress`, given up after `stall_timeout` without a sign of life.
+    async fn run_watched(
+        &self,
+        args: &[&str],
+        progress: tokio::sync::mpsc::Sender<u64>,
+        stall_timeout: Duration,
+    ) -> Result<Vec<u8>, SyncError> {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::process::Command as TokioCommand;
@@ -616,10 +626,10 @@ impl RcloneBackend {
                         Ok(s)  => s,
                         Err(e) => return Err(SyncError::Fatal(format!("rclone wait: {e}"))),
                     },
-                    _ = tokio::time::sleep(self.stall_timeout) => {
+                    _ = tokio::time::sleep(stall_timeout) => {
                         let now = activity.load(Ordering::Relaxed);
                         if now == last_seen {
-                            let secs = self.stall_timeout.as_secs();
+                            let secs = stall_timeout.as_secs();
                             return Err(SyncError::Network(format!(
                                 "rclone stalled (no progress for {secs}s)"
                             )));
@@ -761,9 +771,12 @@ impl Backend for RcloneBackend {
         // --hash requests content hashes (MD5/SHA-1) for reliable change detection.
         // Google Drive returns MD5 for free; other backends may compute on the fly.
         // Hundreds of thousands of files take many minutes, so there is no
-        // time limit as long as rclone keeps listing.
+        // time limit as long as rclone keeps listing. It prints a folder only
+        // once it has all of it, and notices dead connections itself.
+        const LONGEST_SILENCE: Duration = Duration::from_secs(30 * 60);
         let (progress, _) = tokio::sync::mpsc::channel(1);
-        let bytes = self.run_with_progress(&["lsjson", "--recursive", "--hash", &rp], progress).await?;
+        let bytes = self.run_watched(&["lsjson", "--recursive", "--hash", &rp], progress,
+            LONGEST_SILENCE.max(self.stall_timeout)).await?;
         Self::parse_lsjson(&bytes)
     }
 
@@ -1207,6 +1220,12 @@ pub mod mock {
         pub fn seed_dir(&self, path: &str) {
             self.seed_file(path, b"");
             self.inner.lock().unwrap().files.get_mut(path).unwrap().0.is_dir = true;
+        }
+
+        pub fn set_etag_and_size(&self, path: &str, etag: Option<String>, size: u64) {
+            let mut inner = self.inner.lock().unwrap();
+            let meta = &mut inner.files.get_mut(path).unwrap().0;
+            (meta.etag, meta.size) = (etag, size);
         }
 
         /// Remove a file from the mock (simulates remote deletion).

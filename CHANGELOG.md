@@ -4,6 +4,19 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.25] - 2026-12-31
+
+### Fixed
+
+- **A folder renamed elsewhere could show files that wouldn't open.** The
+  kernel kept old names for a while after a change in the cloud, and they led
+  to entries that were gone. It is now told about every such change.
+- **The full listing of a large drive was still given up** when rclone printed
+  nothing for two minutes, which is normal while it reads a huge folder. It
+  may now stay silent for 30 minutes.
+- Failed downloads are written to the log.
+- A file that can't be read is no longer assumed to be text and merged.
+
 ## [0.13.0-beta.24] - 2026-12-31
 
 ### Fixed
