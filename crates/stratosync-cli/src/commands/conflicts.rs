@@ -308,20 +308,41 @@ pub async fn merge(config_path: &Path, path: &Path) -> Result<()> {
             println!("Merged both versions of '{name}'; uploading the result.");
         }
         MergeOutcome::ConflictMarkers(marked) => {
-            let dir = default_data_dir().join("merges");
-            std::fs::create_dir_all(&dir)?;
-            let draft = dir.join(name);
-            std::fs::write(&draft, &marked).with_context(|| format!("write {}", draft.display()))?;
+            let draft = save_draft(&default_data_dir().join("merges"), &v.mount.name, v.file.inode, name, &marked)?;
             let keep = if v.waiting.is_some() { "mine" } else { "cloud" };
             println!("Some edits overlap, so nothing was changed. A draft with both is here:");
-            println!("  {}", draft.display());
+            println!("  {}", quoted(&draft));
             println!("Edit it, copy it over the file, then finish:");
-            println!("  cp '{}' '{}'", draft.display(), in_mount.display());
-            println!("  stratosync conflicts resolve '{}' --keep {keep}", in_mount.display());
+            println!("  cp {} {}", quoted(&draft), quoted(&in_mount));
+            println!("  stratosync conflicts resolve {} --keep {keep}", quoted(&in_mount));
         }
         MergeOutcome::Failed(reason) => anyhow::bail!("merge failed: {reason}"),
     }
     Ok(())
+}
+
+/// In a folder of its own: other files can have the same name.
+fn save_draft(merges: &Path, mount: &str, inode: u64, name: &str, data: &[u8]) -> Result<PathBuf> {
+    use std::os::unix::fs::DirBuilderExt;
+    let dir = merges.join(format!("{mount}-{inode}-{}", chrono::Utc::now().format("%Y%m%dT%H%M%S%3f")));
+    std::fs::create_dir_all(merges).with_context(|| format!("create {}", merges.display()))?;
+    // Fails if it exists, so an earlier draft is never overwritten.
+    std::fs::DirBuilder::new().mode(0o700).create(&dir).with_context(|| format!("create {}", dir.display()))?;
+    let draft = dir.join(name);
+    std::fs::write(&draft, data).with_context(|| format!("write {}", draft.display()))?;
+    Ok(draft)
+}
+
+/// For a command the user is going to paste: file names come from the cloud.
+fn quoted(path: &Path) -> String {
+    let s = path.display().to_string();
+    if !s.chars().any(char::is_control) { return format!("'{}'", s.replace('\'', r"'\''")); }
+    let escaped: String = s.chars().map(|c| match c {
+        '\'' | '\\'          => format!("\\{c}"),
+        c if c.is_control()  => format!("\\u{:04x}", c as u32),
+        c                    => c.to_string(),
+    }).collect();
+    format!("$'{escaped}'")
 }
 
 pub async fn diff(config_path: &Path, path: &Path) -> Result<()> {
@@ -691,6 +712,26 @@ mod tests {
         let other = db.get_by_remote_path(mount_id, "/report").await.unwrap().unwrap();
         assert!(db.conflict_pair(&other).await.unwrap().is_none());
         assert!(find_row(&db, mount_id, "nothing/here").await.unwrap().is_none());
+    }
+
+    #[test]
+    fn printed_commands_are_safe_to_paste() {
+        for name in ["plain.txt", "it's; $(touch oops) `x`.txt", "two\nlines\u{1b}[2J'\\.txt", "é\u{9b}.txt"] {
+            let q = quoted(Path::new(name));
+            assert!(!q.chars().any(char::is_control), "{q}");
+            let out = std::process::Command::new("bash").env("LC_ALL", "C.UTF-8")
+                .args(["-c", &format!("printf %s {q}")]).output().unwrap();
+            assert_eq!(String::from_utf8(out.stdout).unwrap(), name);
+        }
+    }
+
+    #[test]
+    fn drafts_never_replace_each_other() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = save_draft(dir.path(), "m", 7, "notes.txt", b"a").unwrap();
+        let b = save_draft(dir.path(), "m", 8, "notes.txt", b"b").unwrap();
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()));
+        assert_eq!(a.file_name().unwrap(), "notes.txt");
     }
 
     /// `cleanup` deletes what this returns from the cloud, and the path of a

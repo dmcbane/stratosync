@@ -507,6 +507,206 @@ def conflict_keeps_both_and_others_flow(lab):
     check(sha(theirs) in kept and sha(mine) in kept, "one side of the conflict was lost")
 
 
+# ── Conflicts that wait for a decision (on_conflict = "ask") ──────────────────
+
+ASK = dict(poll="5s", sync='on_conflict = "ask"')
+
+
+def cli(lab, *args, ok=True):
+    """The real command, next to the daemon's binary."""
+    r = subprocess.run([str(Path(lab.daemon_bin).with_name("stratosync")), *map(str, args)],
+                       env=lab.env(), capture_output=True, text=True, timeout=60)
+    check((r.returncode == 0) == ok, f"stratosync {' '.join(map(str, args))}: exit {r.returncode}: {r.stdout}{r.stderr}")
+    return r.stdout + r.stderr
+
+
+def copies(lab):
+    return {p.name: p.read_bytes() for p in (lab.remote / ".stratosync-conflicts").rglob("*") if p.is_file()}
+
+
+def crash_and_start(lab):
+    os.killpg(lab.proc.pid, signal.SIGKILL); lab.proc.wait()
+    subprocess.run(["fusermount3", "-uz", str(lab.mnt)], capture_output=True)
+    lab.start()
+
+
+def make_conflicts(lab, files, copied=True):
+    """files: name -> (mine, theirs)"""
+    for n in files: lab.seed(n, b"base " + n.encode())
+    if not lab.proc: lab.start()
+    lab.wait(lambda: all((lab.mnt / n).exists() for n in files), 20, "files not listed")
+    for n in files: (lab.mnt / n).read_bytes()
+    lab.settle()
+    for n, (mine, theirs) in files.items():
+        (lab.mnt / n).write_bytes(mine); lab.seed(n, theirs)
+    lab.wait(lambda: all(lab.rows().get(n) == "conflict" for n in files), 60, "no conflict noticed")
+    if copied:
+        lab.wait(lambda: {sha(m) for m, _ in files.values()} <= {sha(c) for c in copies(lab).values()}, 60, "no safety copy")
+
+
+@scenario
+def ask_decide_later(lab):
+    """Nothing is overwritten while undecided, edits and a crash included;
+    then each choice does what it says."""
+    names = ["mine.txt", "cloud.txt", "both.txt"]
+    files = {n: (b"my version of " + n.encode(), b"their longer version of " + n.encode()) for n in names}
+    make_conflicts(lab, files)
+    files = {n: (m + b", edited", t) for n, (m, t) in files.items()}
+    for n, (m, _) in files.items():
+        with open(lab.mnt / n, "ab") as f: f.write(b", edited")
+    lab.wait(lambda: sorted(copies(lab).values()) == sorted(m for m, _ in files.values()), 30, "safety copies not updated")
+    crash_and_start(lab)
+    other = blob("o", MB); (lab.mnt / "other.bin").write_bytes(other); lab.expect_remote("other.bin", other)
+    time.sleep(7)  # a poll or two
+    for n, (m, t) in files.items():
+        check((lab.mnt / n).read_bytes() == m, f"{n}: local version changed"); check(lab.remote_is(n, t), f"{n}: cloud version changed")
+    out = cli(lab, "conflicts")
+    check(all(str(lab.mnt / n) in out for n in names) and out.count("up to date") == 3, f"list: {out}")
+    check("my version" in cli(lab, "conflicts", "diff", lab.mnt / "mine.txt"), "diff does not show my version")
+    for n in names: cli(lab, "conflicts", "resolve", lab.mnt / n, "--keep", n[:-4])
+    lab.expect_remote("mine.txt", files["mine.txt"][0])
+    for n in ("cloud.txt", "both.txt"):
+        check((lab.mnt / n).read_bytes() == files[n][1], f"{n} is not the cloud version"); check(lab.remote_is(n, files[n][1]), f"{n} changed")
+    lab.wait(lambda: list(copies(lab).values()) == [files["both.txt"][0]], 20, "wrong copies left")
+    shown = [p for p in lab.mnt.iterdir() if ".conflict." in p.name]
+    check(len(shown) == 1 and shown[0].read_bytes() == files["both.txt"][0], f"copy not readable: {shown}")
+    # Second thoughts.
+    cli(lab, "conflicts", "keep-local", lab.mnt / "both.txt")
+    lab.expect_remote("both.txt", files["both.txt"][0])
+    lab.wait(lambda: not copies(lab), 20, "copy not removed"); lab.settle()
+    check("No conflicts" in cli(lab, "conflicts"), "still listed")
+ask_decide_later.opts = ASK
+
+
+@scenario
+def ask_programs_save_over_it(lab):
+    """The ways programs save a file must all count as edits."""
+    def in_place(p, d): p.write_bytes(d)
+    def delete_create(p, d): p.unlink(); time.sleep(1); p.write_bytes(d)
+    def backup_create(p, d): p.rename(f"{p}~"); p.write_bytes(d)
+    def rename_over(p, d): q = p.with_suffix(".tmp"); q.write_bytes(d); q.rename(p)
+    def fsync_rename_over(p, d):
+        q = p.with_suffix(".new")
+        with open(q, "wb") as f: f.write(d); f.flush(); os.fsync(f.fileno())
+        time.sleep(2); q.rename(p)  # uploaded by now
+    ways = [in_place, delete_create, backup_create, rename_over, fsync_rename_over]
+    files = {f"{w.__name__}.txt": (b"mine", b"theirs, " + w.__name__.encode()) for w in ways}
+    make_conflicts(lab, files); final = {}
+    for i in range(3):
+        for w in ways:
+            n = f"{w.__name__}.txt"; final[n] = f"saved {i} by {n}".encode(); w(lab.mnt / n, final[n])
+    lab.wait(lambda: set(final.values()) <= set(copies(lab).values()), 30, "safety copies not updated")
+    crash_and_start(lab); time.sleep(8)
+    for n, d in final.items():
+        check(lab.remote_is(n, files[n][1]), f"{n}: undecided cloud version overwritten or deleted")
+        check((lab.mnt / n).read_bytes() == d, f"{n}: local version lost"); check(lab.rows()[n] == "conflict", f"{n}: not waiting")
+    lab.expect_remote("backup_create.txt~", b"saved 1 by backup_create.txt")
+    left = {p.name for p in lab.remote.iterdir()} - set(files) - {".stratosync-conflicts", "backup_create.txt~"}
+    check(not left, f"leftovers in the cloud: {left}")
+    for n in final: cli(lab, "conflicts", "resolve", lab.mnt / n, "--keep", "mine")
+    for n, d in final.items(): lab.expect_remote(n, d)
+    lab.wait(lambda: not copies(lab), 20, "copies not removed")
+ask_programs_save_over_it.opts = ASK
+
+
+@scenario
+def ask_delete_brings_cloud_version_back(lab):
+    """Deleting a waiting file never deletes the other person's version, not
+    even with a crash right after; deleting it again does."""
+    files = {"d/a.txt": (b"mine", b"their version"), "b.txt": (b"mine too", b"their other version")}
+    make_conflicts(lab, files)
+    for n in files: (lab.mnt / n).unlink()
+    try: (lab.mnt / "d").rmdir(); raise Failed("a folder with an undecided file was removed")
+    except OSError as e: check(e.errno == 39, f"rmdir: {e}")
+    crash_and_start(lab)
+    for n, (_, t) in files.items():
+        lab.wait((lab.mnt / n).exists, 25, f"{n} did not come back")
+        check((lab.mnt / n).read_bytes() == t, f"{n} has the wrong content"); check(lab.remote_is(n, t), f"{n} changed in the cloud")
+    check(len(copies(lab)) == 2, "safety copies must stay for a while")
+    check("No conflicts" in cli(lab, "conflicts"), "still listed")
+    (lab.mnt / "b.txt").unlink()
+    lab.wait(lambda: not (lab.remote / "b.txt").exists(), 20, "the second delete was not carried out")
+ask_delete_brings_cloud_version_back.opts = ASK
+
+
+@scenario
+def ask_cloud_moves_on(lab):
+    """A choice applies to the version the user was shown."""
+    files = {n: (b"mine " + n.encode(), b"their version " + n.encode()) for n in ("changed", "deleted", "deleted2", "same")}
+    make_conflicts(lab, files)
+    lab.seed("changed", b"their second, even longer version")
+    for keep in ("mine", "cloud"):
+        if keep == "mine": check("changed in the cloud again" in cli(lab, "conflicts", "resolve", lab.mnt / "changed", "--keep", keep, ok=False), "no warning")
+        check(lab.remote_is("changed", b"their second, even longer version"), "overwritten unseen")
+    cli(lab, "conflicts", "resolve", lab.mnt / "changed", "--keep", "cloud")
+    check((lab.mnt / "changed").read_bytes() == b"their second, even longer version", "not the newest cloud version")
+    (lab.remote / "deleted").unlink(); (lab.remote / "deleted2").unlink(); lab.seed("same", files["same"][0])
+    lab.wait(lambda: cli(lab, "conflicts").count("cloud: deleted") == 2, 30, "deletion in the cloud not noticed")
+    check((lab.mnt / "deleted").read_bytes() == files["deleted"][0], "local version gone")
+    lab.wait(lambda: lab.rows()["same"] == "cached", 30, "same content, but still a conflict")
+    cli(lab, "conflicts", "resolve", lab.mnt / "deleted", "--keep", "mine"); lab.expect_remote("deleted", files["deleted"][0])
+    cli(lab, "conflicts", "resolve", lab.mnt / "deleted2", "--keep", "cloud")
+    check(not (lab.mnt / "deleted2").exists() and not (lab.remote / "deleted2").exists(), "not deleted here")
+ask_cloud_moves_on.opts = ASK
+
+
+@scenario
+def ask_size_limit_and_many(lab):
+    """No safety copy above the limit, yet "keep both" loses nothing; 50
+    conflicts are settled with one command."""
+    big, grown = blob("big", 3 * MB), blob("grown", 2 * MB)
+    make_conflicts(lab, {"big": (big, b"their big")}, copied=False)
+    make_conflicts(lab, {"grows": (b"small", b"their grows")})
+    (lab.mnt / "grows").write_bytes(grown); time.sleep(5)
+    check(list(copies(lab).values()) == [b"small"], f"copies: {[len(c) for c in copies(lab).values()]}")
+    out = cli(lab, "conflicts"); check("none yet" in out and "out of date" in out, f"list: {out}")
+    many = {f"m{i}": (b"mine %d" % i, b"theirs, number %d" % i) for i in range(50)}
+    make_conflicts(lab, many)
+    check("--all only works" in cli(lab, "conflicts", "resolve", "--all", "--keep", "mine", ok=False), "gave up versions wholesale")
+    check("52 resolved" in cli(lab, "conflicts", "resolve", "--all", "--keep", "both"), "not all resolved")
+    kept = sorted(sha(c) for c in copies(lab).values()); time.sleep(4)
+    check(kept == sorted(sha(c) for c in copies(lab).values()), "a kept copy was removed again")
+    check(kept == sorted(map(sha, [big, grown, *(m for m, _ in many.values())])), "a version was lost")
+    for n, (_, t) in many.items(): check(lab.remote_is(n, t) and (lab.mnt / n).read_bytes() == t, f"{n} is wrong")
+ask_size_limit_and_many.opts = dict(poll="5s", sync='on_conflict = "ask"\nconflict_copy_max_size = "1 MB"')
+
+
+@scenario
+def merge_takes_both_versions(lab):
+    """`conflicts merge` once destroyed the user's version: after both had
+    been kept it merged the cloud version with itself."""
+    base = "".join(f"line {i}\n" for i in range(20)); lab.seed("t.txt", base.encode()); lab.start()
+    check((lab.mnt / "t.txt").read_text() == base, "seed unreadable"); lab.settle(); time.sleep(1)
+    with open(lab.mnt / "t.txt", "r+") as f: f.write(base.replace("line 0\n", "MINE 0\n"))
+    lab.seed("t.txt", base.replace("line 19\n", "their line 19\n").encode())
+    lab.wait(lambda: copies(lab), 30, "no conflict"); lab.settle()
+    lab.wait(lambda: sorted(lab.rows().values()) == ["cached", "conflict"], 20, f"rows: {lab.rows()}")
+    cli(lab, "conflicts", "merge", lab.mnt / "t.txt")
+    lab.expect_remote("t.txt", base.replace("line 0\n", "MINE 0\n").replace("line 19\n", "their line 19\n").encode())
+    lab.wait(lambda: not copies(lab), 20, "copy not removed")
+merge_takes_both_versions.opts = dict(poll="5s")
+
+
+@scenario
+def merge_overlap_gives_a_draft(lab):
+    """Edits that overlap leave the file alone. The printed commands work as
+    they are, also with a name that would mean something to the shell."""
+    n = "it's $(touch oops); x.txt"
+    make_conflicts(lab, {n: (b"my line\n", b"their line\n")})
+    out = cli(lab, "conflicts", "merge", lab.mnt / n)
+    check((lab.mnt / n).read_bytes() == b"my line\n" and lab.remote_is(n, b"their line\n"), "file changed")
+    cp, resolve = [l.strip() for l in out.splitlines() if l.strip().startswith(("cp ", "stratosync "))]
+    draft = next((lab.dir / "data/stratosync/merges").rglob("*.txt")); text = draft.read_text()
+    check("my line" in text and "their line" in text, f"draft: {text}")
+    draft.write_text("both lines\n"); env = lab.env()
+    env["PATH"] = f"{Path(lab.daemon_bin).parent}:{env['PATH']}"
+    for c in (cp, resolve):
+        r = subprocess.run(["bash", "-c", c], env=env, cwd=lab.dir, capture_output=True, text=True, timeout=60)
+        check(r.returncode == 0, f"{c}: {r.stderr}")
+    lab.expect_remote(n, b"both lines\n"); check(not (lab.dir / "oops").exists(), "the file name was run as a command")
+merge_overlap_gives_a_draft.opts = ASK
+
+
 # ── Runner ───────────────────────────────────────────────────────────────────
 
 def run_one(name, daemon, root):

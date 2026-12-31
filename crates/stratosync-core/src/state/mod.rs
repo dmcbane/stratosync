@@ -690,6 +690,7 @@ impl StateDb {
     ) -> Result<()> {
         let mut conn = self.conn.lock().await;
         let tx = conn.transaction()?;
+        clear_name(&tx, inode, new_parent, new_name)?;
         tx.execute(
             "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, local_change_at=unixepoch()
              WHERE inode=?4",
@@ -1573,6 +1574,19 @@ pub struct MountHealth {
 }
 
 /// The two steps the poller takes for a deletion event, for tests.
+/// Before `inode` is renamed to this name. The caller has already removed what
+/// it replaces, but the poller may have listed that again since. Rows with
+/// content of their own stay, and make the rename fail.
+fn clear_name(conn: &rusqlite::Connection, inode: Inode, parent: Inode, name: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM file_index WHERE parent_inode=?1 AND name=?2 AND inode<>?3 AND cache_path IS NULL
+            AND kind=(SELECT kind FROM file_index WHERE inode=?3)
+            AND NOT EXISTS (SELECT 1 FROM file_index c WHERE c.parent_inode=file_index.inode)",
+        params![parent as i64, name, inode as i64],
+    )?;
+    Ok(())
+}
+
 #[cfg(test)]
 impl StateDb {
     async fn delete_remote(&self, mount: u32, path: &str, id: Option<&str>) -> Result<Option<(Inode, Option<PathBuf>)>> {
@@ -3164,6 +3178,7 @@ impl StateDb {
     ) -> Result<()> {
         let mut conn = self.conn.lock().await;
         let conn = conn.transaction()?;
+        clear_name(&conn, inode, new_parent, new_name)?;
         conn.execute(
             "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, cache_path=?4,
                                    local_change_at=unixepoch()

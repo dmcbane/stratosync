@@ -540,6 +540,34 @@ mod tests {
         assert!(!db.conflict_of(f).await.unwrap().unwrap().copy_is_current());
     }
 
+    /// The poller can list the replaced file again just before the rename.
+    #[tokio::test]
+    async fn a_rename_replaces_what_the_poller_just_put_there() {
+        let (db, mid, root) = setup_db_with_mount().await;
+        let new = |name: &str, kind| NewFileEntry {
+            mount_id: mid, parent: root, name: name.into(), remote_path: name.into(), kind, size: 3,
+            mtime: from_unix(1), etag: Some("old".into()), status: SyncStatus::Remote, cache_path: None, cache_size: None,
+        };
+        let tmp = add(&db, mid, root, "tmp").await;
+        let listed = db.insert_file(&new("doc", FileKind::File)).await.unwrap();
+        db.rename_entry(tmp, root, "doc", "doc", Some("/c/doc".as_ref())).await.unwrap();
+        assert!(db.get_by_inode(listed).await.unwrap().is_none());
+        assert_eq!(db.get_by_remote_path(mid, "doc").await.unwrap().unwrap().inode, tmp);
+
+        let dir = db.insert_file(&new("d1", FileKind::Directory)).await.unwrap();
+        let listed = db.insert_file(&new("d2", FileKind::Directory)).await.unwrap();
+        db.rename_dir(mid, dir, root, "d2", "d1", "d2", None).await.unwrap();
+        assert!(db.get_by_inode(listed).await.unwrap().is_none());
+
+        // Never something with content of its own.
+        let other = add(&db, mid, root, "other").await;
+        db.rename_entry(other, root, "doc", "doc", None).await.unwrap_err();
+        let full = db.insert_file(&new("d3", FileKind::Directory)).await.unwrap();
+        add(&db, mid, full, "x").await;
+        db.rename_dir(mid, dir, root, "d3", "d2", "d3", None).await.unwrap_err();
+        assert!(db.get_by_inode(tmp).await.unwrap().is_some() && db.get_by_inode(full).await.unwrap().is_some());
+    }
+
     #[tokio::test]
     async fn an_upload_that_ends_late_does_not_end_the_conflict() {
         let (db, _, _, f) = waiting().await;
