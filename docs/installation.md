@@ -62,8 +62,9 @@ sudo dpkg -i stratosync_0.13.0-beta.22_amd64.deb
 curl -LO https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0.beta.22-1.x86_64.rpm
 sudo dnf install ./stratosync-0.13.0.beta.22-1.x86_64.rpm
 
-# Arch Linux (AUR)
-yay -S stratosync-git
+# Arch Linux (not on the AUR yet; builds the latest main from source)
+git clone https://github.com/dmcbane/stratosync
+cd stratosync/contrib/packaging/aur && makepkg -si
 
 # Any distro (tarball)
 curl -LO https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0-beta.22-linux-x86_64.tar.gz

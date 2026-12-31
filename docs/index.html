@@ -193,8 +193,9 @@
 <span class="cmd">curl</span> <span class="flag">-LO</span> <span class="str">https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0.beta.22-1.x86_64.rpm</span>
 <span class="cmd">sudo dnf install</span> ./stratosync-0.13.0.beta.22-1.x86_64.rpm
 
-<span class="comment"># Arch (AUR)</span>
-<span class="cmd">yay</span> <span class="flag">-S</span> stratosync-git
+<span class="comment"># Arch (not on the AUR yet; builds from source)</span>
+<span class="cmd">git clone</span> <span class="str">https://github.com/dmcbane/stratosync</span>
+<span class="cmd">cd</span> stratosync/contrib/packaging/aur &amp;&amp; <span class="cmd">makepkg</span> <span class="flag">-si</span>
 
 <span class="comment"># Any distro (tarball)</span>
 <span class="cmd">curl</span> <span class="flag">-LO</span> <span class="str">https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0-beta.22-linux-x86_64.tar.gz</span>
@@ -467,7 +468,7 @@
     <div class="phase">
       <span class="phase-badge done">Done</span>
       <h3>Phase 4: Performance & UX</h3>
-      <p>Pin/unpin for offline. Range-read fast path. Readdir prefetch. Nautilus emblem extension. System tray indicator. WebDAV sidecar backend. Distribution packaging (.deb, .rpm, AUR) for x86_64 and ARM64.</p>
+      <p>Pin/unpin for offline. Range-read fast path. Readdir prefetch. Nautilus emblem extension. System tray indicator. WebDAV sidecar backend. Distribution packaging (.deb, .rpm, Arch PKGBUILD) for x86_64 and ARM64.</p>
     </div>
     <div class="phase">
       <span class="phase-badge done">Done</span>

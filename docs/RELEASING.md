@@ -31,7 +31,8 @@ Release with all artifacts attached and auto-generated release notes.
    | `aur/PKGBUILD` | `pkgver` → `0.12.0beta.2` (fallback for when no git tag is found) |
 
    If the minimum Rust version changed, also update `BuildRequires` in the
-   spec and `Build-Depends` in `debian/control`.
+   spec, `Build-Depends` in `debian/control`, and the `msrv` job in
+   `.github/workflows/ci.yml`.
 
 4. **Close out the CHANGELOG section.** Rename
    `## [0.12.0-beta.1] - YYYY-MM-DD` (the previous header) and add a new
@@ -69,8 +70,8 @@ Per arch (`x86_64`, `aarch64`):
 - `stratosync_VERSION_ARCH.deb` — Debian/Ubuntu package.
 - `stratosync-VERSION-1.ARCH.rpm` — Fedora/RHEL package.
 
-The AUR package (`stratosync-git`) tracks `main` and is independent of the
-release pipeline.
+The Arch `PKGBUILD` (`stratosync-git`) tracks `main` and is independent of the
+release pipeline. It is not published on the AUR.
 
 ## Recovering from a botched release
 

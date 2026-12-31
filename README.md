@@ -47,7 +47,7 @@ Linux has excellent cloud sync tools, but none that provide all three: **on-dema
 - File versioning with CLI list/restore
 - Prometheus `/metrics` endpoint (opt-in)
 - Nautilus emblem extension and `stratosync-tray` system-tray indicator
-- Distribution packages (`.deb`, `.rpm`, AUR) for x86_64 and ARM64
+- Distribution packages (`.deb`, `.rpm`, Arch `PKGBUILD`) for x86_64 and ARM64
 
 See the [CHANGELOG](CHANGELOG.md) for release-by-release detail.
 

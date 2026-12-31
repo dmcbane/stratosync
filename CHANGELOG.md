@@ -2,6 +2,20 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- **Debian packages of pre-releases sorted after the final release.**
+  The `.deb` version is now `0.13.0~beta.N`, not `0.13.0-beta.N`, so
+  dpkg will treat 0.13.0 as an upgrade. Systems with an earlier beta
+  `.deb` installed will see one downgrade warning on the next install.
+- **Arch install instructions** pointed at an AUR package that doesn't
+  exist. They now build from the `PKGBUILD` in this repository.
+
+### Changed
+- `Cargo.toml` declares Rust 1.85 as the minimum, and CI checks it.
+- CI now fails on Clippy warnings; all existing ones are fixed.
+
 ## [0.13.0-beta.22] - 2026-12-31
 
 ### Fixed
