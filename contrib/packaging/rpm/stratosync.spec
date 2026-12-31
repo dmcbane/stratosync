@@ -1,11 +1,15 @@
+# Cargo/git spelling of the version. RPM forbids `-` in Version, so
+# pre-releases use `~` there, which also sorts them before the final release.
+%global upstream_version 0.13.0-beta.22
+
 Name:           stratosync
-Version:        0.12.0
-Release:        2%{?dist}
+Version:        0.13.0~beta.22
+Release:        1%{?dist}
 Summary:        Linux cloud sync daemon with on-demand FUSE3 filesystem
 
 License:        MIT OR Apache-2.0
 URL:            https://github.com/dmcbane/stratosync
-Source0:        %{name}-%{version}.tar.gz
+Source0:        %{name}-%{upstream_version}.tar.gz
 
 BuildRequires:  rust >= 1.85
 BuildRequires:  cargo
@@ -43,7 +47,7 @@ and Konqueror, matching the Nautilus / Nemo / Caja Python extensions
 stale). Pulls in KF6 KIO at runtime — install only on KDE Plasma desktops.
 
 %prep
-%autosetup
+%autosetup -n %{name}-%{upstream_version}
 
 %build
 cargo build --release
@@ -111,6 +115,9 @@ DESTDIR=%{buildroot} cmake --install contrib/file-managers/dolphin/overlay-plugi
 %{_libdir}/qt6/plugins/kf6/overlayicon/stratosyncoverlay.so
 
 %changelog
+* Thu Dec 31 2026 Dale McBane <noreply@example.com> - 0.13.0~beta.22-1
+- Update to 0.13.0-beta.22; see CHANGELOG.md for details.
+- Require Rust 1.85 to build.
 * Mon Apr 27 2026 Dale McBane <noreply@example.com> - 0.12.0-2
 - Add stratosync-dolphin-overlay subpackage: KF6 KOverlayIconPlugin that
   renders sync-status emblems on Dolphin / Konqueror to match the
