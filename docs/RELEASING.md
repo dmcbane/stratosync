@@ -63,7 +63,7 @@ Release with all artifacts attached and auto-generated release notes.
    ```
 
 9. **Verify** by downloading one of the artifacts on a clean box and
-   running `stratosync version` / `stratosyncd --version`. Both should
+   running `stratosync --version` / `stratosyncd --version`. Both should
    report the new version.
 
 ## What ships in each release

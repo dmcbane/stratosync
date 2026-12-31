@@ -5,11 +5,12 @@
 > [!WARNING]
 > **Stratosync is below version 1.0, so expect beta quality.** Keep a separate backup of anything you can't replace. Before you try it:
 >
-> - **0.14.0 changes a lot of the sync code.** It has passed its automatic tests and tests on real accounts, but has had very little everyday use yet.
-> - **Only Google Drive and personal OneDrive accounts have had real use.** Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and
+> - **0.14.0 changes a lot of the sync code.** It has passed its automatic tests, but has had very little everyday use yet. Large transfers and
+>   changes made on other devices were also tested on a real Google Drive account. On OneDrive, listing was checked on a real account, but picking up
+>   renames and deletions made on other devices has only automatic tests.
+> - **0.14.0 has only been tried with Google Drive and a personal OneDrive.** Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and
 >   Google shared drives should work, but we haven't tried this version with them.
-> - **It has only been used on an Ubuntu-based x86_64 system.** We don't know of anyone who has used the ARM64 builds, or the Fedora and Arch
->   packages, for real yet.
+> - **0.14.0 has only been run on an Ubuntu-based x86_64 system.** We haven't tried its ARM64 builds, or its Fedora and Arch packages.
 > - **The first start can take a while.** Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes
 >   made on other devices don't show up until it's done, and a restart begins the listing again.
 > - **Google Drive allows several files with the same name in one folder.** Stratosync shows only one of them. The others stay safe in the cloud.
