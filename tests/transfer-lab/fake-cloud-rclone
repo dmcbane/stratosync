@@ -1,0 +1,33 @@
+#!/bin/bash
+# rclone wrapper used by lab.py: logs every call, then optionally delays it,
+# fails it, or caps its bandwidth, before handing over to the real rclone.
+#
+#   $LAB/ctl/delay.<op>   seconds to sleep first
+#   $LAB/ctl/fail.<op>    COUNT|EXIT_CODE|PATH_SUBSTRING|MESSAGE
+#   $LAB/ctl/bwlimit      value for --bwlimit
+op=$1
+printf '%s\t%s\t%s\n' "$EPOCHREALTIME" "$$" "$*" >> "$LAB/rclone.log"
+if [[ -f $LAB/ctl/delay.$op ]]; then sleep "$(<"$LAB/ctl/delay.$op")"; fi
+if [[ -f $LAB/ctl/fail.$op ]]; then
+  IFS='|' read -r count code match msg < "$LAB/ctl/fail.$op"
+  if [[ "$*" == *"$match"* ]]; then
+    for ((i = 0; i < count; i++)); do
+      # mkdir is atomic, so parallel calls can't claim the same failure.
+      if mkdir "$LAB/ctl/used.$op.$i" 2>/dev/null; then
+        printf '{"level":"error","msg":"%s"}\n' "$msg" >&2
+        exit "$code"
+      fi
+    done
+  fi
+fi
+# Cloud uploads appear all at once when they finish; a local folder would show
+# a growing file. Upload to a staging area, then move into place.
+if [[ $op == copyto && $3 == lab:/* ]]; then
+  src=$2 dest=$LAB/remote/${3#lab:/}; stage=$LAB/stage/$$; shift 3
+  [[ -f $LAB/ctl/bwlimit ]] && set -- "$@" --bwlimit "$(<"$LAB/ctl/bwlimit")"
+  # Die with the daemon's kill: the child must not outlive this wrapper.
+  setpriv --pdeathsig KILL "$REAL_RCLONE" copyto "$src" "$stage" "$@" || exit
+  mkdir -p "$(dirname "$dest")" && exec mv "$stage" "$dest"
+fi
+if [[ -f $LAB/ctl/bwlimit ]]; then exec "$REAL_RCLONE" "$@" --bwlimit "$(<"$LAB/ctl/bwlimit")"; fi
+exec "$REAL_RCLONE" "$@"

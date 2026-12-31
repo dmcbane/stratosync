@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Transfer lab: end-to-end reliability tests for stratosync file transfers.
+
+Runs a real stratosyncd on a real FUSE mount against a local folder that
+stands in for the cloud. Every scenario gets its own daemon, config, state
+DB, cache, mount and "cloud", so nothing here touches a live daemon or a
+real account. Needs /dev/fuse, fusermount3 and rclone.
+
+  lab.py --daemon target/release/stratosyncd [-j 6] [scenario ...]
+"""
+import argparse, concurrent.futures as cf, hashlib, json, os, shutil, signal
+import sqlite3, subprocess, sys, threading, time, traceback
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+MB = 1 << 20
+SCENARIOS = {}
+
+
+def scenario(fn):
+    SCENARIOS[fn.__name__] = fn
+    return fn
+
+
+def sha(data): return hashlib.sha256(data).hexdigest()
+
+
+def blob(seed, size):
+    """Deterministic, incompressible content."""
+    return hashlib.shake_128(str(seed).encode()).digest(size)
+
+
+class Failed(AssertionError): pass
+
+
+def check(ok, msg):
+    if not ok: raise Failed(msg)
+
+
+class Lab:
+    def __init__(self, name, daemon, root, poll="2s", quota="2 GiB", sync=""):
+        self.name, self.daemon_bin = name, daemon
+        self.dir = root / name
+        self.mnt, self.remote, self.ctl = (self.dir / d for d in ("mnt", "remote", "ctl"))
+        for d in (self.mnt, self.remote, self.ctl): d.mkdir(parents=True)
+        # Unique mount name: the DB and cache are named after it.
+        self.mount = f"xferlab-{name}"
+        (self.dir / "rclone.conf").write_text(f"[lab]\ntype = alias\nremote = {self.remote}\n")
+        (self.dir / "config.toml").write_text(f"""
+[daemon]
+log_level = "debug"
+socket = "{self.dir}/s.sock"
+[daemon.sync]
+{sync}
+[[mount]]
+name = "{self.mount}"
+remote = "lab:/"
+mount_path = "{self.mnt}"
+cache_quota = "{quota}"
+poll_interval = "{poll}"
+""")
+        self.proc, self.stop_sampler, self.facts = None, threading.Event(), {}
+        self.peak_procs, self.overlaps = 0, set()
+
+    # ── daemon ──
+    def env(self):
+        return dict(os.environ, LAB=str(self.dir), REAL_RCLONE=shutil.which("rclone"),
+                    STRATOSYNC_RCLONE=str(HERE / "fake-cloud-rclone"),
+                    STRATOSYNC_CONFIG=str(self.dir / "config.toml"),
+                    RCLONE_CONFIG=str(self.dir / "rclone.conf"),
+                    XDG_DATA_HOME=str(self.dir / "data"), XDG_CACHE_HOME=str(self.dir / "cache"),
+                    RUST_LOG="stratosync=debug,stratosyncd=debug,stratosync_core=debug",
+                    NO_COLOR="1", DBUS_SESSION_BUS_ADDRESS="disabled:")
+
+    def start(self):
+        log = open(self.dir / "daemon.log", "a")
+        self.proc = subprocess.Popen([self.daemon_bin], env=self.env(), stdout=log, stderr=log,
+                                     start_new_session=True)
+        if not self.sampler_running():
+            self.sampler = threading.Thread(target=self.sample, daemon=True); self.sampler.start()
+        self.wait(self.mounted, 15, "mount did not come up")
+        return self
+
+    def sampler_running(self): return getattr(self, "sampler", None) and self.sampler.is_alive()
+
+    def mounted(self):
+        """True only if the mount is present AND answers."""
+        if f" {self.mnt} fuse" not in Path("/proc/mounts").read_text(): return False
+        return subprocess.run(["stat", "-f", str(self.mnt)], capture_output=True, timeout=10).returncode == 0
+
+    def sample(self):
+        """Track live rclone children, and two uploads to one path at once."""
+        while not self.stop_sampler.wait(0.05):
+            uploads, n = [], 0
+            for t in Path(f"/proc/{self.proc.pid}/task").glob("*/children"):
+                try: kids = t.read_text().split()
+                except OSError: continue
+                for k in kids:
+                    try: argv = Path(f"/proc/{k}/cmdline").read_bytes().decode().split("\0")
+                    except OSError: continue
+                    if not any("rclone" in a for a in argv[:2]): continue
+                    n += 1
+                    if "copyto" in argv:
+                        dest = argv[argv.index("copyto") + 2]
+                        if dest.startswith("lab:"): uploads.append(dest)
+            self.peak_procs = max(self.peak_procs, n)
+            self.overlaps |= {d for d in uploads if uploads.count(d) > 1}
+
+    def cleanup(self):
+        self.stop_sampler.set()
+        if self.proc and self.proc.poll() is None:
+            os.killpg(self.proc.pid, signal.SIGKILL); self.proc.wait()
+        subprocess.run(["fusermount3", "-uz", str(self.mnt)], capture_output=True)
+
+    # ── cloud controls ──
+    def set(self, key, value): (self.ctl / key).write_text(f"{value}\n")
+    def unset(self, key): (self.ctl / key).unlink()
+    def fail(self, op, count, code, match, msg): self.set(f"fail.{op}", f"{count}|{code}|{match}|{msg}")
+
+    def seed(self, path, data):
+        p = self.remote / path; p.parent.mkdir(parents=True, exist_ok=True); p.write_bytes(data)
+
+    def calls(self, op, match=""):
+        f = self.dir / "rclone.log"
+        rows = [l.split("\t", 2)[2].rstrip() for l in f.read_text().splitlines()] if f.exists() else []
+        return [r for r in rows if r.startswith(op + " ") and match in r]
+
+    def uploads(self, path): return [c for c in self.calls("copyto") if f" lab:/{path} --checksum" in c]
+
+    # ── waiting and checking ──
+    def wait(self, cond, timeout, msg):
+        end = time.time() + timeout
+        while time.time() < end:
+            if cond(): return
+            time.sleep(0.1)
+        raise Failed(f"{msg} (after {timeout}s)")
+
+    def rows(self):
+        db = self.dir / "data/stratosync" / f"{self.mount}.db"
+        c = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=5)
+        try: return {p: s for p, s in c.execute("select remote_path,status from file_index where kind='file'")}
+        finally: c.close()
+
+    def remote_is(self, path, data):
+        try: return (self.remote / path).read_bytes() == data
+        except OSError: return False
+
+    def expect_remote(self, path, data, timeout=40):
+        try: self.wait(lambda: self.remote_is(path, data), timeout, "")
+        except Failed:
+            p = self.remote / path
+            what = "missing" if not p.exists() else f"wrong content ({p.stat().st_size} of {len(data)} bytes)"
+            raise Failed(f"cloud copy of {path} is {what} after {timeout}s; daemon says {self.rows().get(path)!r}")
+
+    def settle(self, timeout=40):
+        """Wait until nothing is waiting to upload and no transfer runs."""
+        def idle():
+            busy = [s for s in self.rows().values() if s in ("dirty", "uploading", "hydrating")]
+            return not busy
+        self.wait(idle, timeout, "uploads never finished"); time.sleep(1)
+
+    def cp(self, src, dst, timeout=60):
+        r = subprocess.run(["cp", str(src), str(dst)], capture_output=True, text=True, timeout=timeout)
+        check(r.returncode == 0, f"cp failed: {r.stderr.strip()}")
+
+
+# ── Copying to the cloud ─────────────────────────────────────────────────────
+
+@scenario
+def copy_in_many(lab):
+    """12 files copied in at once all arrive intact."""
+    lab.set("bwlimit", "30M"); lab.start()
+    src = lab.dir / "src"; src.mkdir()
+    files = {f"f{i}.bin": blob(i, 8 * MB) for i in range(12)}
+    for n, d in files.items(): (src / n).write_bytes(d)
+    with cf.ThreadPoolExecutor(4) as ex: list(ex.map(lambda n: lab.cp(src / n, lab.mnt / n), files))
+    for n, d in files.items(): lab.expect_remote(n, d, 60)
+
+
+def _upload_survives(lab, op, code, msg, match="a.bin", count=1):
+    lab.start(); d = blob("a", 2 * MB)
+    lab.fail(op, count, code, match, msg)
+    (lab.mnt / "a.bin").write_bytes(d)
+    lab.expect_remote("a.bin", d, 40); lab.settle(20)
+
+
+@scenario
+def upload_retries_rate_limit(lab):
+    """Google's 403 rate limit is temporary: the upload is retried."""
+    _upload_survives(lab, "copyto", 1, "googleapi: Error 403: User Rate Limit Exceeded, userRateLimitExceeded")
+
+
+@scenario
+def upload_retries_connection_reset(lab):
+    """A dropped connection is temporary."""
+    _upload_survives(lab, "copyto", 1, "read tcp 10.0.0.1:443: read: connection reset by peer")
+
+
+@scenario
+def upload_retries_server_error(lab):
+    """A 5xx is temporary."""
+    _upload_survives(lab, "copyto", 1, "googleapi: Error 503: Backend Error, backendError")
+
+
+@scenario
+def upload_retries_unexpected_eof(lab):
+    _upload_survives(lab, "copyto", 1, "unexpected EOF")
+
+
+@scenario
+def upload_retries_parent_not_found(lab):
+    """The folder was only just created and the cloud can't see it yet."""
+    _upload_survives(lab, "copyto", 3, "Attempt 3/3 failed with 1 errors and: directory not found")
+
+
+@scenario
+def upload_survives_stat_failure(lab):
+    """The upload worked but the check after it said 'not found'."""
+    _upload_survives(lab, "lsjson", 3, "error listing: directory not found", match="a.bin")
+
+
+@scenario
+def slow_writer(lab):
+    """A program that writes with pauses: upload the finished file once."""
+    lab.start(); parts = [blob(i, 2 * MB) for i in range(4)]
+    with open(lab.mnt / "slow.bin", "wb", buffering=0) as f:
+        for p in parts: f.write(p); time.sleep(3)
+    lab.expect_remote("slow.bin", b"".join(parts)); lab.settle()
+    n = len(lab.uploads("slow.bin")); lab.facts["uploads"] = n
+    check(n == 1, f"uploaded {n} times while still being written")
+
+
+# ── Changing a file while it uploads ─────────────────────────────────────────
+
+def _start_slow_upload(lab, name, size=24 * MB, bw="4M"):
+    lab.set("bwlimit", bw); lab.start(); d = blob(name, size)
+    (lab.mnt / name).write_bytes(d)
+    lab.wait(lambda: lab.uploads(name), 20, "upload never started"); time.sleep(1.5)
+    return d
+
+
+@scenario
+def write_during_upload(lab):
+    """Appending mid-upload: the final version wins, with no overlap."""
+    d = _start_slow_upload(lab, "a.bin"); extra = blob("x", MB)
+    with open(lab.mnt / "a.bin", "ab") as f: f.write(extra)
+    lab.expect_remote("a.bin", d + extra, 60); lab.settle()
+    check(not lab.overlaps, f"two uploads of the same file ran at once: {lab.overlaps}")
+
+
+@scenario
+def rename_during_upload(lab):
+    """Renaming mid-upload: only the new name exists, with full content."""
+    d = _start_slow_upload(lab, "old.bin")
+    os.rename(lab.mnt / "old.bin", lab.mnt / "new.bin")
+    lab.expect_remote("new.bin", d, 40); lab.settle()
+    check(not (lab.remote / "old.bin").exists(), "the old name is still in the cloud")
+
+
+@scenario
+def delete_during_upload(lab):
+    """Deleting mid-upload: the file does not come back."""
+    _start_slow_upload(lab, "gone.bin")
+    os.unlink(lab.mnt / "gone.bin"); time.sleep(12)
+    check(not (lab.remote / "gone.bin").exists(), "deleted file is still in the cloud")
+    check(not (lab.mnt / "gone.bin").exists(), "deleted file reappeared in the mount")
+
+
+@scenario
+def move_folder_after_copy(lab):
+    """Renaming a folder whose files haven't uploaded yet."""
+    lab.set("bwlimit", "10M"); lab.start(); files = {f"{i}.bin": blob(i, 3 * MB) for i in range(4)}
+    (lab.mnt / "d1").mkdir()
+    for n, d in files.items(): (lab.mnt / "d1" / n).write_bytes(d)
+    os.rename(lab.mnt / "d1", lab.mnt / "d2")
+    for n, d in files.items(): lab.expect_remote(f"d2/{n}", d, 30)
+    lab.settle()
+    check(not list((lab.remote / "d1").glob("*")) if (lab.remote / "d1").exists() else True,
+          "files were left in the old folder")
+    for n, d in files.items(): check((lab.mnt / "d2" / n).read_bytes() == d, f"d2/{n} reads back wrong")
+
+
+# ── Replacing and moving ─────────────────────────────────────────────────────
+
+@scenario
+def replace_by_rename(lab):
+    """Save-as-temp-then-rename (GNOME, editors, browsers) over a file."""
+    lab.seed("doc.pdf", blob("v1", MB)); lab.set("delay.deletefile", 4); lab.start()
+    check((lab.mnt / "doc.pdf").read_bytes() == blob("v1", MB), "seed file unreadable")
+    d = blob("v2", 2 * MB)
+    (lab.mnt / ".goutputstream-X").write_bytes(d)
+    os.rename(lab.mnt / ".goutputstream-X", lab.mnt / "doc.pdf")
+    lab.expect_remote("doc.pdf", d); lab.settle(); time.sleep(6)
+    check(lab.remote_is("doc.pdf", d), "the new version was deleted from the cloud afterwards")
+    check((lab.mnt / "doc.pdf").read_bytes() == d, "mount shows the wrong version")
+
+
+@scenario
+def overwrite_not_downloaded(lab):
+    """Copying over a cloud file that was never downloaded: new data wins."""
+    old, new = blob("old", 12 * MB), blob("new", 5 * MB)
+    lab.seed("a.bin", old); lab.set("bwlimit", "4M"); lab.start(); os.listdir(lab.mnt)
+    (lab.dir / "new").write_bytes(new); lab.cp(lab.dir / "new", lab.mnt / "a.bin")
+    lab.expect_remote("a.bin", new); time.sleep(4); lab.settle()
+    check(lab.remote_is("a.bin", new), "the old version came back in the cloud")
+    check((lab.mnt / "a.bin").read_bytes() == new, "the mount shows the old version")
+
+
+@scenario
+def edit_not_downloaded(lab):
+    """Changing a few bytes of a file that was never downloaded."""
+    old = blob("old", 12 * MB); lab.seed("a.bin", old); lab.set("bwlimit", "6M"); lab.start(); os.listdir(lab.mnt)
+    with open(lab.mnt / "a.bin", "r+b", buffering=0) as f: f.seek(MB); f.write(b"EDIT")
+    lab.expect_remote("a.bin", old[:MB] + b"EDIT" + old[MB + 4:])
+
+
+@scenario
+def cloud_change_during_local_edit(lab):
+    """Someone else changes the file while ours waits to upload: the poller
+    must not hide that, or their version is silently overwritten."""
+    base = blob("base", 2 * MB); lab.seed("c.bin", base); lab.start()
+    check((lab.mnt / "c.bin").read_bytes() == base, "seed unreadable"); lab.settle()
+    mine, theirs = blob("mine", 2 * MB), blob("theirs", 2 * MB)
+    with open(lab.mnt / "c.bin", "r+b", buffering=0) as f:
+        f.write(mine[:MB]); lab.seed("c.bin", theirs)
+        for i in range(8): f.seek(MB + i); f.write(mine[MB + i:MB + i + 1]); time.sleep(0.8)
+        f.seek(MB); f.write(mine[MB:])
+    time.sleep(4); lab.settle()
+    kept = {sha(p.read_bytes()) for p in lab.remote.rglob("*") if p.is_file()}
+    check(sha(theirs) in kept, "their version was silently overwritten")
+    check(sha(mine) in kept, "our version was lost")
+
+
+@scenario
+def move_between_folders(lab):
+    """Moving a file must not entangle it with a same-named one."""
+    lab.start(); a, b = blob("a", MB), blob("b", MB)
+    (lab.mnt / "one").mkdir(); (lab.mnt / "two").mkdir()
+    (lab.mnt / "one/x.bin").write_bytes(a); lab.expect_remote("one/x.bin", a); lab.settle()
+    os.rename(lab.mnt / "one/x.bin", lab.mnt / "two/y.bin")
+    (lab.mnt / "one/y.bin").write_bytes(b)
+    check((lab.mnt / "two/y.bin").read_bytes() == a, "the moved file now has the other file's content")
+    lab.expect_remote("two/y.bin", a); lab.expect_remote("one/y.bin", b)
+
+
+# ── Copying from the cloud ───────────────────────────────────────────────────
+
+@scenario
+def copy_out_large(lab):
+    """One large file: content intact, without a process per read."""
+    d = blob("big", 120 * MB); lab.seed("big.bin", d); lab.set("bwlimit", "12M"); lab.start()
+    os.listdir(lab.mnt); t = time.time()
+    lab.cp(lab.mnt / "big.bin", lab.dir / "out.bin", 110)
+    lab.facts.update(seconds=round(time.time() - t), rclone_cat_calls=len(lab.calls("cat")), peak=lab.peak_procs)
+    check((lab.dir / "out.bin").read_bytes() == d, "copied file is corrupt")
+    check(len(lab.calls("cat")) <= 10, f"started {len(lab.calls('cat'))} rclone processes to read one file")
+
+
+@scenario
+def copy_out_parallel(lab):
+    """8 large files at once: bounded number of processes."""
+    files = {f"p{i}.bin": blob(i, 30 * MB) for i in range(8)}
+    for n, d in files.items(): lab.seed(n, d)
+    lab.set("bwlimit", "4M"); lab.start(); os.listdir(lab.mnt)
+    with cf.ThreadPoolExecutor(8) as ex:
+        list(ex.map(lambda n: lab.cp(lab.mnt / n, lab.dir / n, 110), files))
+    lab.facts.update(peak=lab.peak_procs, rclone_cat_calls=len(lab.calls("cat")))
+    for n, d in files.items(): check((lab.dir / n).read_bytes() == d, f"{n} is corrupt")
+    check(lab.peak_procs <= 12, f"{lab.peak_procs} rclone processes at once")
+
+
+@scenario
+def download_retries_rate_limit(lab):
+    """A rate limit during download must not fail the copy."""
+    d = blob("big", 40 * MB); lab.seed("big.bin", d); lab.set("bwlimit", "20M"); lab.start()
+    os.listdir(lab.mnt); msg = "googleapi: Error 403: User Rate Limit Exceeded, userRateLimitExceeded"
+    lab.fail("copyto", 1, 1, "big.bin", msg); lab.fail("cat", 5, 1, "big.bin", msg)
+    lab.cp(lab.mnt / "big.bin", lab.dir / "out.bin")
+    check((lab.dir / "out.bin").read_bytes() == d, "copied file is corrupt")
+
+
+@scenario
+def evict_during_read(lab):
+    """A full cache must not remove a file that is being read."""
+    files = {f"e{i}.bin": blob(i, 25 * MB) for i in range(4)}
+    for n, d in files.items(): lab.seed(n, d)
+    lab.start(); os.listdir(lab.mnt); got = b""
+    lab.cp(lab.mnt / "e0.bin", lab.dir / "warm")
+    with open(lab.mnt / "e0.bin", "rb", buffering=0) as f:
+        got += f.read(MB); os.posix_fadvise(f.fileno(), 0, 0, os.POSIX_FADV_RANDOM)
+        for n in list(files)[1:]: lab.cp(lab.mnt / n, lab.dir / n)
+        lab.wait(lambda: "eviction complete" in (lab.dir / "daemon.log").read_text(), 75, "eviction never ran")
+        while chunk := f.read(MB): got += chunk
+    check(got == files["e0.bin"], "read returned wrong content")
+
+
+evict_during_read.opts = dict(quota="60 MiB")
+
+
+# ── Crashes and shutdown ─────────────────────────────────────────────────────
+
+@scenario
+def crash_and_restart(lab):
+    """Killed outright (out of memory): the mount comes back by itself and
+    the interrupted upload completes."""
+    d = _start_slow_upload(lab, "a.bin")
+    # systemd-oomd kills the unmount helper along with the daemon, which
+    # leaves a dead mount behind. Kill the helper first to reproduce that.
+    subprocess.run(["pkill", "-KILL", "-f", f"fusermount3.*{lab.mnt}"])
+    os.killpg(lab.proc.pid, signal.SIGKILL); lab.proc.wait()
+    check(str(lab.mnt) in Path("/proc/mounts").read_text(), "test setup: expected a dead mount")
+    lab.start(); check((lab.mnt / "a.bin").read_bytes() == d, "file unreadable after restart")
+    lab.expect_remote("a.bin", d, 60)
+
+
+@scenario
+def stop_cleanly(lab):
+    """`systemctl stop` sends SIGTERM: exit promptly and unmount."""
+    lab.start(); lab.proc.send_signal(signal.SIGTERM)
+    try: code = lab.proc.wait(15)
+    except subprocess.TimeoutExpired: raise Failed("still running 15s after SIGTERM")
+    check(code == 0, f"exit status {code} instead of 0: died without its shutdown steps")
+    check(str(lab.mnt) not in Path("/proc/mounts").read_text(), "still mounted")
+
+
+# ── Conflicts ────────────────────────────────────────────────────────────────
+
+@scenario
+def conflict_keeps_both_and_others_flow(lab):
+    """A conflict on a big file keeps both versions, and neither freezes
+    the mount nor holds up other files."""
+    base = blob("base", 20 * MB); lab.seed("c.bin", base); lab.start()
+    check((lab.mnt / "c.bin").read_bytes() == base, "seed unreadable"); lab.settle()
+    mine, theirs = blob("mine", 20 * MB), blob("theirs", 20 * MB)
+    lab.set("bwlimit", "2M"); lab.seed("c.bin", theirs)
+    with open(lab.mnt / "c.bin", "r+b") as f: f.write(mine)
+    lab.wait(lambda: "upload conflict" in (lab.dir / "daemon.log").read_text(), 30, "no conflict detected")
+    slowest, other = 0, blob("o", 3 * MB)
+    with open(lab.mnt / "other.bin", "wb", buffering=0) as f:
+        for i in range(0, len(other), 4096):
+            t = time.time(); f.write(other[i:i + 4096]); slowest = max(slowest, time.time() - t)
+    lab.facts["slowest_write_s"] = round(slowest, 2)
+    lab.expect_remote("other.bin", other, 15)
+    check(slowest < 1, f"a write to another file froze for {slowest:.0f}s")
+    lab.settle(60)
+    kept = {sha(p.read_bytes()) for p in lab.remote.rglob("*") if p.is_file()}
+    check(sha(theirs) in kept and sha(mine) in kept, "one side of the conflict was lost")
+
+
+# ── Runner ───────────────────────────────────────────────────────────────────
+
+def run_one(name, daemon, root):
+    fn = SCENARIOS[name]; lab = Lab(name, daemon, root, **getattr(fn, "opts", {})); t = time.time()
+    try: fn(lab); err = None
+    except Failed as e: err = str(e)
+    except Exception as e: err = f"{type(e).__name__}: {e}"; (lab.dir / "trace.txt").write_text(traceback.format_exc())
+    finally: lab.cleanup()
+    return dict(name=name, ok=err is None, error=err, secs=round(time.time() - t), facts=lab.facts,
+                peak=lab.peak_procs, overlaps=len(lab.overlaps))
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--daemon", required=True); ap.add_argument("-j", type=int, default=6)
+    ap.add_argument("--dir", default="target/transfer-lab/run"); ap.add_argument("--one", help=argparse.SUPPRESS)
+    ap.add_argument("scenarios", nargs="*"); a = ap.parse_args()
+    root, daemon = Path(a.dir).resolve(), str(Path(a.daemon).resolve())
+    if a.one: print(json.dumps(run_one(a.one, daemon, root))); return 0
+    unknown = set(a.scenarios) - set(SCENARIOS)
+    if unknown: ap.error(f"unknown scenario(s): {', '.join(sorted(unknown))}")
+    names = a.scenarios or list(SCENARIOS)
+    for n in names:
+        subprocess.run(["fusermount3", "-uz", str(root / n / "mnt")], capture_output=True)
+        shutil.rmtree(root / n, ignore_errors=True)
+
+    def spawn(n):
+        # One process per scenario: a wedged mount can only hang its own.
+        p = subprocess.Popen([sys.executable, __file__, "--daemon", daemon, "--dir", str(root), "--one", n],
+                             stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try: out, err = p.communicate(timeout=170); return json.loads(out)
+        except (subprocess.TimeoutExpired, ValueError) as e:
+            p.kill(); subprocess.run(["fusermount3", "-uz", str(root / n / "mnt")], capture_output=True)
+            subprocess.run(["pkill", "-KILL", "-f", f"{root}/{n}/"])
+            return dict(name=n, ok=False, error=f"scenario hung or crashed: {type(e).__name__}", secs=170, facts={}, peak=0, overlaps=0)
+    bad = 0
+    with cf.ThreadPoolExecutor(a.j) as ex:
+        for r in ex.map(spawn, names):
+            bad += not r["ok"]
+            print(f"{'PASS' if r['ok'] else 'FAIL'}  {r['name']:<38}{r['secs']:>4}s  {r['error'] or ''} {r['facts'] or ''}", flush=True)
+    print(f"\n{len(names) - bad} passed, {bad} failed"); return bad > 0
+
+
+if __name__ == "__main__": sys.exit(main())
