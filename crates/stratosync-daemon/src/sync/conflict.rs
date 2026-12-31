@@ -22,6 +22,7 @@ use stratosync_core::{
     types::{FileEntry, FileKind, SyncStatus, CONFLICT_PREFIX},
 };
 use stratosync_core::state::NewFileEntry;
+use super::OpenTable;
 
 // Re-export for callers that used conflict::git_available() directly.
 pub use stratosync_core::merge::git_available;
@@ -46,6 +47,7 @@ pub async fn resolve(
     base_store:  &Arc<BaseStore>,
     sync_config: &Arc<SyncConfig>,
     has_git:     bool,
+    open:        &OpenTable,
 ) -> Result<()> {
     let cache_path = match &entry.cache_path {
         Some(p) => p.clone(),
@@ -70,8 +72,8 @@ pub async fn resolve(
                 path = %entry.remote_path,
                 "conflict: local and remote contain identical bytes, refreshing ETag"
             );
-            db.set_cached(
-                entry.inode, &cache_path, fs_meta.len(),
+            db.set_uploaded(
+                entry.inode, fs_meta.len(),
                 remote_meta.etag.as_deref(), remote_meta.mtime, remote_meta.size,
             ).await?;
             return Ok(());
@@ -118,8 +120,8 @@ pub async fn resolve(
                             let meta = backend.upload(&cache_path, &entry.remote_path, None).await?;
 
                             // Update DB with merged version
-                            db.set_cached(
-                                entry.inode, &cache_path, merged_size,
+                            db.set_uploaded(
+                                entry.inode, merged_size,
                                 meta.etag.as_deref(), meta.mtime, meta.size,
                             ).await?;
 
@@ -194,68 +196,54 @@ pub async fn resolve(
     backend.upload(&cache_path, &conflict_remote, None).await?;
 
     // ── 3. Download the winning remote version ────────────────────────────────
-    backend.download(&entry.remote_path, &cache_path).await?;
+    // Metadata first: if the cloud changes again after this, the next upload
+    // notices. Then to a temporary file, so a failed download can't damage
+    // the local version.
+    let remote_meta = backend.stat(&entry.remote_path).await?;
+    let tmp = cache_path.with_file_name(format!(".stratosync-winner-{}.tmp", entry.inode));
+    if let Err(e) = backend.download(&entry.remote_path, &tmp).await {
+        let _ = tokio::fs::remove_file(&tmp).await;
+        return Err(e.into());
+    }
+    let size = tokio::fs::metadata(&tmp).await?.len();
 
-    let fs_meta = tokio::fs::metadata(&cache_path).await?;
-
-    // ── 4. Update DB ──────────────────────────────────────────────────────────
-
-    // Fetch fresh metadata for the canonical remote path.
-    // If stat fails (e.g. transient network error), fall back to local file
-    // metadata. The consequence is a missing etag, which means the next
-    // upload will skip the optimistic-lock check — acceptable because we
-    // just downloaded the winning version moments ago.
-    let remote_meta = match backend.stat(&entry.remote_path).await {
-        Ok(meta) => meta,
-        Err(e) => {
-            warn!(
-                inode = entry.inode,
-                path = %entry.remote_path,
-                "stat after conflict download failed, using local metadata: {e}"
-            );
-            stratosync_core::types::RemoteMetadata {
-                path:      entry.remote_path.clone(),
-                name:      entry.name.clone(),
-                size:      fs_meta.len(),
-                mtime:     std::time::SystemTime::now(),
-                is_dir:    false,
-                etag:      None,
-                checksum:  None,
-                mime_type: None,
-                item_id:   None,
+    // ── 4. Swap it in and update the DB ───────────────────────────────────────
+    {
+        let _lock = open.lock(entry.inode).await;
+        let row = db.get_by_inode(entry.inode).await?;
+        match row.filter(|r| r.status != SyncStatus::Dirty).and_then(|r| r.cache_path) {
+            Some(path) => {
+                tokio::fs::rename(&tmp, &path).await?;
+                db.set_uploaded(
+                    entry.inode, size, remote_meta.etag.as_deref(), remote_meta.mtime, size,
+                ).await?;
+            }
+            None => {
+                // Edited again (or deleted) meanwhile. Keep that; its own
+                // upload will find this conflict once more.
+                info!(inode = entry.inode, "file changed during conflict resolution; keeping the local version");
+                let _ = tokio::fs::remove_file(&tmp).await;
             }
         }
-    };
+    }
 
-    // Update canonical inode with the downloaded version
-    db.set_cached(
-        entry.inode,
-        &cache_path,
-        fs_meta.len(),
-        remote_meta.etag.as_deref(),
-        remote_meta.mtime,
-        remote_meta.size,
-    ).await?;
-
-    // Insert a new inode for the conflict file
-    // (fetch its metadata from the backend after upload)
-    let conflict_meta = backend.stat(&conflict_remote).await;
-    let conflict_size = conflict_meta.as_ref().map(|m| m.size).unwrap_or(fs_meta.len());
-    let conflict_etag = conflict_meta.as_ref().ok().and_then(|m| m.etag.clone());
-
-    db.insert_file(&NewFileEntry {
-        mount_id:    entry.mount_id,
-        parent:      entry.parent,
-        name:        conflict_name.clone(),
-        remote_path: conflict_remote.clone(),
-        kind:        FileKind::File,
-        size:        conflict_size,
-        mtime:       std::time::SystemTime::now(),
-        etag:        conflict_etag,
-        status:      SyncStatus::Conflict,
-        cache_path:  None,   // conflict file lives remotely; not pinned locally
-        cache_size:  None,
-    }).await?;
+    // Insert a row for the conflict file, unless a retry already has one.
+    if db.get_by_remote_path(entry.mount_id, &conflict_remote).await?.is_none() {
+        let conflict_meta = backend.stat(&conflict_remote).await?;
+        db.insert_file(&NewFileEntry {
+            mount_id:    entry.mount_id,
+            parent:      entry.parent,
+            name:        conflict_name.clone(),
+            remote_path: conflict_remote.clone(),
+            kind:        FileKind::File,
+            size:        conflict_meta.size,
+            mtime:       std::time::SystemTime::now(),
+            etag:        conflict_meta.etag,
+            status:      SyncStatus::Conflict,
+            cache_path:  None,   // conflict file lives remotely; not pinned locally
+            cache_size:  None,
+        }).await?;
+    }
 
     // ── 5. Desktop notification ───────────────────────────────────────────────
     super::notification::send(
@@ -286,7 +274,11 @@ fn make_conflict_name(original_name: &str, cache_path: &Path) -> String {
     let stem = p.file_stem().and_then(|s| s.to_str()).unwrap_or(original_name);
     let ext  = p.extension().and_then(|e| e.to_str());
 
-    let ts   = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
+    // The time of the edit, not of this attempt: a retry then reuses the
+    // same name instead of leaving another copy.
+    let edited: chrono::DateTime<Utc> = std::fs::metadata(cache_path).and_then(|m| m.modified())
+        .map_or_else(|_| Utc::now(), Into::into);
+    let ts   = edited.format("%Y%m%dT%H%M%SZ").to_string();
     let hash = file_hash_prefix(cache_path);
 
     match ext {
@@ -561,7 +553,8 @@ mod tests {
         backend.upload(&remote_file, "notes.txt", None).await.unwrap(); // overwrite
 
         // Resolve the conflict
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // Check: merged file should have BOTH changes
         let merged = std::fs::read_to_string(&cache_path).unwrap();
@@ -600,7 +593,8 @@ mod tests {
         std::fs::write(&remote_file, remote_content).unwrap();
         backend.upload(&remote_file, "config.txt", None).await.unwrap();
 
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // The canonical file should have the remote version (remote wins in keep-both)
         let canonical = std::fs::read_to_string(&cache_path).unwrap();
@@ -628,7 +622,8 @@ mod tests {
         // Seed the remote with the exact same content the local cache has.
         backend.upload(&cache_path, "Hellboy.chum", None).await.unwrap();
 
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // No conflict sibling should exist — the pre-check short-circuits.
         let children = db.list_children(mount_id, FUSE_ROOT_INODE).await.unwrap();
@@ -659,7 +654,8 @@ mod tests {
         std::fs::write(&remote_file, remote_content).unwrap();
         backend.upload(&remote_file, "doc.txt", None).await.unwrap();
 
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // Canonical file should have the remote version (remote wins)
         let canonical = std::fs::read_to_string(&cache_path).unwrap();
@@ -700,7 +696,8 @@ mod tests {
         std::fs::write(&remote_file, remote_content).unwrap();
         backend.upload(&remote_file, "image.bin", None).await.unwrap();
 
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // Should fall through to keep-both (remote wins canonical)
         let canonical = std::fs::read(&cache_path).unwrap();
@@ -735,7 +732,8 @@ mod tests {
         std::fs::write(&remote_file, remote_content).unwrap();
         backend.upload(&remote_file, "notes.txt", None).await.unwrap();
 
-        resolve(&entry, &db, &backend, &base_store, &sync_config, true).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, true, &OpenTable::default()).await.unwrap();
 
         // Should be keep-both despite base version existing
         let canonical = std::fs::read_to_string(&cache_path).unwrap();
@@ -768,7 +766,8 @@ mod tests {
         backend.upload(&remote_file, "readme.md", None).await.unwrap();
 
         // Pass has_git=false to simulate no git installed
-        resolve(&entry, &db, &backend, &base_store, &sync_config, false).await.unwrap();
+        db.claim_upload(entry.inode).await.unwrap(); // as run_upload does
+        resolve(&entry, &db, &backend, &base_store, &sync_config, false, &OpenTable::default()).await.unwrap();
 
         // Should fall through to keep-both
         let canonical = std::fs::read_to_string(&cache_path).unwrap();

@@ -2,12 +2,21 @@
 # rclone wrapper used by lab.py: logs every call, then optionally delays it,
 # fails it, or caps its bandwidth, before handing over to the real rclone.
 #
-#   $LAB/ctl/delay.<op>   seconds to sleep first
+#   $LAB/ctl/delay.<op>   seconds to sleep first (may use $RANDOM)
 #   $LAB/ctl/fail.<op>    COUNT|EXIT_CODE|PATH_SUBSTRING|MESSAGE
 #   $LAB/ctl/bwlimit      value for --bwlimit
+#   $LAB/ctl/hold.<op>    first keep a real rclone busy for this many seconds
+#   $LAB/ctl/nohash       list without checksums: a cloud has them stored, but
+#                         here every listing would read all files
 op=$1
 printf '%s\t%s\t%s\n' "$EPOCHREALTIME" "$$" "$*" >> "$LAB/rclone.log"
-if [[ -f $LAB/ctl/delay.$op ]]; then sleep "$(<"$LAB/ctl/delay.$op")"; fi
+if [[ $op == lsjson && -f $LAB/ctl/nohash ]]; then
+  for a; do shift; [[ $a == --hash ]] || set -- "$@" "$a"; done
+fi
+if [[ -f $LAB/ctl/delay.$op ]]; then eval "sleep $(<"$LAB/ctl/delay.$op")"; fi
+if [[ -f $LAB/ctl/hold.$op ]]; then
+  "$REAL_RCLONE" cat lab:/big.bin --bwlimit 1M --count "$(<"$LAB/ctl/hold.$op")M" > /dev/null
+fi
 if [[ -f $LAB/ctl/fail.$op ]]; then
   IFS='|' read -r count code match msg < "$LAB/ctl/fail.$op"
   if [[ "$*" == *"$match"* ]]; then

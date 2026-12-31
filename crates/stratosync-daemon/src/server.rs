@@ -152,6 +152,7 @@ mod tests {
             Duration::from_secs(60), Duration::from_millis(500), 2,
             None,  // no bandwidth schedule in tests
             0,     // versioning disabled in tests
+            crate::sync::RemoteOps::new(mount_id, Arc::clone(&db), Arc::clone(&backend)), Arc::default(),
         ));
         let poller_state = Arc::new(tokio::sync::RwLock::new(PollerStatus {
             mode: "full-listing".into(),

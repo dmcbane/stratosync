@@ -29,7 +29,7 @@ use stratosync_core::{
     ipc::ActiveHydration,
     state::{NewFileEntry, StateDb}, types::*, GlobSet,
 };
-use crate::sync::upload_queue::{UploadQueue, UploadTrigger};
+use crate::sync::{upload_queue::{UploadQueue, UploadTrigger}, OpenTable, RemoteOps};
 
 /// Callers blocked on an in-progress hydration, keyed by inode. Each is
 /// woken with the hydration's outcome (an errno on failure).
@@ -55,6 +55,9 @@ pub struct HydrationTracker {
     pub in_flight:     Arc<DashMap<Inode, ActiveHydration>>,
     pub first_started: Arc<DashMap<Inode, i64>>,
     pub attempts:      Arc<DashMap<Inode, u32>>,
+    /// Where each running download is being written. Downloads are written
+    /// front to back, so readers can use the part that has arrived.
+    pub partials: Arc<DashMap<Inode, PathBuf>>,
 }
 
 impl HydrationTracker {
@@ -78,11 +81,11 @@ fn now_unix() -> i64 {
 }
 
 pub struct OpenFile {
-    pub inode:       Inode,
-    pub cache_path:  PathBuf,
-    pub remote_path: String,
-    pub flags:       i32,
-    pub hydrating:   bool,
+    pub inode:  Inode,
+    pub writer: bool,
+    /// Local content, once there is any. Holding it open means eviction,
+    /// deletion or renaming can't pull the file out from under a reader.
+    pub file:   Option<Arc<std::fs::File>>,
 }
 
 // Extended attributes exposed as read-only metadata.
@@ -102,8 +105,8 @@ pub struct StratoFs {
     pub rt:                Handle,
     pub open_files:        Arc<DashMap<u64, OpenFile>>,
     pub next_fh:           Arc<AtomicU64>,
-    pub hydration_waiters: HydrationWaiters,
-    pub hydration_tracker: HydrationTracker,
+    pub hydrator:          Hydrator,
+    pub ops:               Arc<RemoteOps>,
     /// Bandwidth schedule gating background prefetch (see
     /// `transfer_window` config). User-initiated `open()` always
     /// proceeds — the gate only suppresses the speculative prefetch
@@ -229,62 +232,95 @@ fn errno(e: &SyncError) -> libc::c_int {
     }
 }
 
-pub async fn hydrate_if_needed(
-    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &Path,
-    inode: Inode,
-    waiters: &HydrationWaiters,
-    tracker: &HydrationTracker,
-    base_store: &Arc<BaseStore>, sync_config: &Arc<SyncConfig>,
-) -> Result<(), SyncError> {
-    const MAX_RETRIES: u32 = 3;
-    const WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+/// Downloads files into the local cache, one download per file at a time.
+#[derive(Clone)]
+pub struct Hydrator {
+    pub db:          Arc<StateDb>,
+    pub backend:     Arc<dyn Backend>,
+    pub cache_dir:   PathBuf,
+    pub waiters:     HydrationWaiters,
+    pub tracker:     HydrationTracker,
+    pub base_store:  Arc<BaseStore>,
+    pub sync_config: Arc<SyncConfig>,
+    pub open:        Arc<OpenTable>,
+    /// Caps parallel downloads (`max_hydration_concurrent`).
+    pub slots:       Arc<tokio::sync::Semaphore>,
+    /// First pause between tries of a failed download; doubles each time.
+    pub retry_pause: std::time::Duration,
+}
 
-    for attempt in 0..MAX_RETRIES {
-        let entry = db.get_by_inode(inode).await?
-            .ok_or_else(|| SyncError::NotFound(format!("inode {inode}")))?;
-        match entry.status {
-            SyncStatus::Cached | SyncStatus::Dirty
-            | SyncStatus::Uploading | SyncStatus::Conflict => return Ok(()),
-            SyncStatus::Remote | SyncStatus::Stale => {
-                db.set_status(inode, SyncStatus::Hydrating).await
-                    .map_err(|e| SyncError::Fatal(e.to_string()))?;
-                return do_hydrate(db, backend, cache_dir, waiters, tracker, &entry, base_store, sync_config).await;
-            }
-            SyncStatus::Hydrating => {
-                let (tx, rx) = oneshot::channel();
-                waiters.entry(inode).or_default().push(tx);
-                match tokio::time::timeout(WAIT_TIMEOUT, rx).await {
-                    Ok(Ok(Ok(()))) => return Ok(()),
-                    Ok(Ok(Err(e))) => return Err(SyncError::Transient(format!("hydration failed: {e}"))),
-                    Ok(Err(_)) => {
-                        // Sender dropped — retry (download may have crashed)
-                    }
-                    Err(_) => {
-                        // Timeout — reset to Remote so next attempt retries download
-                        warn!(inode, attempt, "hydration wait timed out after 5 min, resetting");
-                        let _ = db.set_status(inode, SyncStatus::Remote).await;
-                        if attempt + 1 >= MAX_RETRIES {
-                            return Err(SyncError::Transient(
-                                format!("hydration timed out after {MAX_RETRIES} attempts"),
-                            ));
-                        }
-                    }
+/// Tries per download for temporary failures.
+const DOWNLOAD_TRIES: u32 = 5;
+
+impl Hydrator {
+    /// Start downloading in the background, unless that is already under
+    /// way or not needed.
+    pub async fn start(&self, inode: Inode) -> Result<(), SyncError> {
+        if self.db.claim_hydration(inode).await? {
+            let me = self.clone();
+            tokio::spawn(async move {
+                match me.db.get_by_inode(inode).await {
+                    Ok(Some(entry)) => { let _ = do_hydrate(&me, &entry).await; }
+                    Ok(None) => {}
+                    Err(e) => error!(inode, "download not started: {e}"),
                 }
+            });
+        }
+        Ok(())
+    }
+
+    /// Wait until the whole file is available locally. There is no time
+    /// limit: the download itself gives up when it stops making progress.
+    pub async fn ensure_local(&self, inode: Inode) -> Result<(), SyncError> {
+        loop {
+            let (tx, rx) = oneshot::channel();
+            self.waiters.entry(inode).or_default().push(tx);
+            // Look only after registering, so a finish can't be missed.
+            let entry = self.db.get_by_inode(inode).await?
+                .ok_or_else(|| SyncError::NotFound(format!("inode {inode}")))?;
+            if entry.status.has_local_data() { return Ok(()); }
+            if entry.status.needs_hydration() { self.start(inode).await?; }
+            match tokio::time::timeout(std::time::Duration::from_secs(10), rx).await {
+                Ok(Ok(Err(e))) => return Err(SyncError::Transient(format!("download failed: errno {e}"))),
+                Ok(_)  => {}
+                Err(_) => self.recover_orphan(inode).await?,
             }
         }
     }
-    Err(SyncError::Transient("hydration failed after retries".into()))
+
+    /// A row that says "downloading" with no download behind it would be
+    /// stuck for good; put it back.
+    async fn recover_orphan(&self, inode: Inode) -> Result<(), SyncError> {
+        if !self.tracker.in_flight.contains_key(&inode) {
+            self.db.release_hydration(inode).await?;
+        }
+        Ok(())
+    }
+
+    /// Bytes from a running download, if they have arrived. Otherwise how
+    /// many bytes there are so far.
+    async fn read_partial(&self, inode: Inode, offset: u64, len: usize) -> Result<Vec<u8>, u64> {
+        use std::os::unix::fs::FileExt;
+        let Some(base) = self.tracker.partials.get(&inode).map(|p| p.clone()) else { return Err(0) };
+        write_ops::blocking(move || {
+            // Newer rclone versions add a suffix while downloading.
+            let prefix = base.file_name().unwrap_or_default().to_owned();
+            let path = std::fs::read_dir(base.parent().unwrap_or(&base))?.flatten()
+                .find(|e| e.file_name().as_bytes().starts_with(prefix.as_bytes()))
+                .map(|e| e.path()).ok_or(std::io::ErrorKind::NotFound)?;
+            let file = std::fs::File::open(path)?;
+            let have = file.metadata()?.len();
+            if have < offset + len as u64 { return Ok(Err(have)); }
+            let mut buf = vec![0; len];
+            file.read_exact_at(&mut buf, offset)?;
+            Ok(Ok(buf))
+        }).await.unwrap_or(Err(0))
+    }
 }
 
-async fn do_hydrate(
-    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &Path,
-    waiters: &HydrationWaiters,
-    tracker: &HydrationTracker,
-    entry: &FileEntry,
-    base_store: &Arc<BaseStore>, sync_config: &Arc<SyncConfig>,
-) -> Result<(), SyncError> {
-    let cache_path = write_ops::safe_cache_path(cache_dir, &entry.remote_path)
-        .map_err(|e| SyncError::Fatal(format!("unsafe cache path: errno {e}")))?;
+/// Carry out a download the caller has claimed (`claim_hydration`).
+async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
+    let Hydrator { db, backend, cache_dir, waiters, tracker, base_store, sync_config, .. } = h;
     // Use inode + random suffix for temp files to prevent symlink races
     let rand: u64 = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH).unwrap_or_default()
@@ -314,6 +350,8 @@ async fn do_hydrate(
         bytes_downloaded: None,
     });
 
+    tracker.partials.insert(entry.inode, tmp_path.clone());
+
     // Spawn a forwarder that pumps backend-reported byte progress into
     // the in-flight DashMap row. The channel is small (rclone fires at
     // most once per second) and bounded so a slow consumer can never
@@ -331,15 +369,48 @@ async fn do_hydrate(
     });
 
     let result: Result<(), SyncError> = async {
-        backend.download_with_progress(&entry.remote_path, &tmp_path, progress_tx).await?;
+        let _slot = h.slots.acquire().await.map_err(|e| SyncError::Fatal(e.to_string()))?;
+        let mut pause = h.retry_pause;
+        for attempt in 1.. {
+            // The file may have been renamed since; ask for its current path
+            // once the cloud has caught up with that.
+            let Some(now) = db.get_by_inode(entry.inode).await? else { return Ok(()) };
+            if db.has_pending_op(entry.mount_id, &now.remote_path).await? && attempt < 200 {
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                continue;
+            }
+            match backend.download_with_progress(&now.remote_path, &tmp_path, progress_tx.clone()).await {
+                Ok(()) => break,
+                Err(e) if e.is_retryable() && attempt < DOWNLOAD_TRIES => {
+                    warn!(inode = entry.inode, attempt, "download failed, trying again: {e}");
+                    tokio::time::sleep(pause).await;
+                    pause *= 2;
+                }
+                Err(e) => return Err(e),
+            }
+        }
+
+        let _lock = h.open.lock(entry.inode).await;
+        let row = db.get_by_inode(entry.inode).await?;
+        let Some(row) = row.filter(|r| r.status.is_hydrating()) else {
+            // Deleted or overwritten locally meanwhile: that wins.
+            debug!(inode = entry.inode, "download no longer wanted");
+            let _ = tokio::fs::remove_file(&tmp_path).await;
+            return Ok(());
+        };
+        let cache_path = write_ops::pick_cache_path(
+            db, row.mount_id, cache_dir, &row.remote_path, Some(row.inode)).await
+            .map_err(|e| SyncError::Fatal(format!("unsafe cache path: errno {e}")))?;
         if let Some(p) = cache_path.parent() {
             tokio::fs::create_dir_all(p).await.map_err(SyncError::Io)?;
         }
         tokio::fs::rename(&tmp_path, &cache_path).await.map_err(SyncError::Io)?;
         let meta = tokio::fs::metadata(&cache_path).await.map_err(SyncError::Io)?;
-        db.set_cached(entry.inode, &cache_path, meta.len(),
-            entry.etag.as_deref(), entry.mtime, entry.size).await
-            .map_err(|e| SyncError::Fatal(e.to_string()))?;
+        db.finish_hydration(entry.inode, &cache_path, meta.len(), entry.etag.as_deref()).await?;
+        if let Some(old) = row.cache_path.filter(|p| *p != cache_path) {
+            let _ = tokio::fs::remove_file(old).await;
+        }
+        drop(_lock);
 
         // Snapshot base version for 3-way merge (best-effort, non-blocking)
         let max_size = sync_config.base_max_file_size_bytes().unwrap_or(10 * 1024 * 1024);
@@ -479,7 +550,7 @@ async fn do_hydrate(
             // (harmless but misleading in logs). reset_hydrating on
             // daemon restart handles any inode left stuck.
             if !stale_path_pruned {
-                if let Err(e) = db.set_status(entry.inode, SyncStatus::Remote).await {
+                if let Err(e) = db.release_hydration(entry.inode).await {
                     warn!(inode = entry.inode, "failed to reset status after hydration error: {e}");
                 }
             }
@@ -520,6 +591,7 @@ async fn do_hydrate(
     // attempt count, matching the spirit of the rule.
     progress_task.abort();
     tracker.in_flight.remove(&entry.inode);
+    tracker.partials.remove(&entry.inode);
     let terminal = match &result {
         Ok(())                      => true,
         Err(SyncError::NotFound(_)) => stale_path_pruned,
@@ -538,48 +610,25 @@ async fn do_hydrate(
 }
 
 async fn populate_directory(
-    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, mid: u32, dir: &FileEntry,
+    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, ops: &RemoteOps, mid: u32, dir: &FileEntry,
 ) -> Result<(), anyhow::Error> {
+    // A folder just renamed here has its new name in the cloud only once
+    // that rename has run.
+    if !ops.settled(&dir.remote_path, std::time::Duration::from_secs(30)).await? {
+        anyhow::bail!("{:?} still has changes waiting for the cloud", dir.remote_path);
+    }
     debug!(inode = dir.inode, path = %dir.remote_path, "populating directory");
-    let children = match backend.list(&dir.remote_path).await {
-        Ok(c) => c,
-        Err(e) if !dir.status.needs_hydration() => {
-            // Directory exists locally (e.g. just created via mkdir) but the
-            // remote listing failed — the async mkdir may not have completed
-            // yet.  Treat as empty and mark listed so that create/lookup
-            // inside it can proceed immediately.
-            debug!(inode = dir.inode, error = %e, "locally-created dir not listable on remote — treating as empty");
+    match list_into_db(db, backend, mid, dir).await {
+        Ok(()) => {}
+        // Exists here (e.g. just created) but the cloud doesn't list it
+        // yet: empty as far as we know. Other failures are not "empty".
+        Err(SyncError::NotFound(e)) if !dir.status.needs_hydration() => {
+            debug!(inode = dir.inode, "local folder not in the cloud yet: {e}");
             db.mark_dir_listed(dir.inode).await?;
             return Ok(());
         }
         Err(e) => return Err(anyhow::anyhow!("list {:?}: {e}", dir.remote_path)),
-    };
-    debug!(inode = dir.inode, count = children.len(), "listed children");
-
-    // Load tombstones to skip recently-deleted entries
-    let tombstones = db.active_tombstones(mid).await.unwrap_or_default();
-
-    let entries: Vec<_> = children.iter().filter(|child| {
-        // Reject entries with path traversal or null bytes
-        if child.name.contains("..") || child.name.contains('\0') || child.name.contains('/') {
-            warn!(name = %child.name, "skipping entry with unsafe filename");
-            return false;
-        }
-        let full_path = write_ops::join_remote(&dir.remote_path, &child.name);
-        // Skip tombstoned entries
-        !tombstones.iter().any(|t| full_path == *t || full_path.starts_with(&format!("{t}/")))
-    }).map(|child| {
-        let kind = if child.is_dir { FileKind::Directory } else { FileKind::File };
-        let full_path = write_ops::join_remote(&dir.remote_path, &child.name);
-        (child.name.clone(), full_path, kind, child.size, child.mtime, child.etag.clone())
-    }).collect();
-
-    db.batch_upsert_remote_files(mid, dir.inode, &entries).await
-        .with_context(|| format!("batch upsert {} children under inode {}", entries.len(), dir.inode))?;
-
-    debug!(inode = dir.inode, "upserts complete");
-    db.mark_dir_listed(dir.inode).await?;
-    debug!(inode = dir.inode, "directory populated");
+    }
 
     // Prefetch: populate child directories in the background so the next
     // cd/ls into a subdirectory is instant (one level of lookahead).
@@ -588,11 +637,42 @@ async fn populate_directory(
     Ok(())
 }
 
+/// List one folder in the cloud and store the result.
+async fn list_into_db(
+    db: &StateDb, backend: &Arc<dyn Backend>, mid: u32, dir: &FileEntry,
+) -> Result<(), SyncError> {
+    let listed_at = now_unix();
+    // Before and after: something deleted while the listing ran may still
+    // be in it, and its delete may have finished by the time it returns.
+    let mut deleted = db.active_tombstones(mid).await?;
+    let children = backend.list(&dir.remote_path).await?;
+    deleted.extend(db.active_tombstones(mid).await?);
+
+    let entries: Vec<_> = children.into_iter().filter_map(|c| {
+        if c.name.contains("..") || c.name.contains('\0') || c.name.contains('/') {
+            warn!(name = %c.name, "skipping entry with unsafe filename");
+            return None;
+        }
+        let path = write_ops::join_remote(&dir.remote_path, &c.name);
+        if deleted.iter().any(|t| path.strip_prefix(t.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/'))) {
+            return None;
+        }
+        let kind = if c.is_dir { FileKind::Directory } else { FileKind::File };
+        Some((c.name, path, kind, c.size, c.mtime, c.etag))
+    }).collect();
+    db.store_dir_listing(mid, dir, &entries, listed_at).await?;
+    debug!(inode = dir.inode, count = entries.len(), "directory populated");
+    Ok(())
+}
+
 fn spawn_prefetch_child_dirs(
     db: Arc<StateDb>, backend: Arc<dyn Backend>, mid: u32, parent_inode: Inode,
 ) {
     tokio::spawn(async move {
-        let children = db.list_children(mid, parent_inode).await.unwrap_or_default();
+        let children = match db.list_children(mid, parent_inode).await {
+            Ok(c) => c,
+            Err(e) => { warn!(parent_inode, "prefetch: {e:#}"); return; }
+        };
         let sem = Arc::new(tokio::sync::Semaphore::new(4));
         for child in children {
             if child.kind != FileKind::Directory || child.dir_listed.is_some() {
@@ -603,24 +683,9 @@ fn spawn_prefetch_child_dirs(
             let sem = Arc::clone(&sem);
             tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire().await else { return };
-                // Inline the populate logic to avoid the !Send issue
-                let list = match backend.list(&child.remote_path).await {
-                    Ok(l) => l,
-                    Err(e) => { debug!(inode = child.inode, "prefetch list failed: {e}"); return; }
-                };
-                let entries: Vec<_> = list.iter().filter(|c| {
-                    !c.name.contains("..") && !c.name.contains('\0') && !c.name.contains('/')
-                }).map(|c| {
-                    let kind = if c.is_dir { FileKind::Directory } else { FileKind::File };
-                    let full_path = write_ops::join_remote(&child.remote_path, &c.name);
-                    (c.name.clone(), full_path, kind, c.size, c.mtime, c.etag.clone())
-                }).collect();
-                if let Err(e) = db.batch_upsert_remote_files(mid, child.inode, &entries).await {
-                    debug!(inode = child.inode, "prefetch upsert failed: {e}");
-                    return;
+                if let Err(e) = list_into_db(&db, &backend, mid, &child).await {
+                    debug!(inode = child.inode, "prefetch list failed: {e}");
                 }
-                let _ = db.mark_dir_listed(child.inode).await;
-                debug!(inode = child.inode, count = entries.len(), "prefetched directory");
             });
         }
     });
@@ -630,14 +695,10 @@ fn spawn_prefetch_child_dirs(
 /// Files under the configured `prefetch_threshold` are hydrated in the
 /// background so they're cached before the user opens them.
 fn spawn_prefetch_small_files(
-    db: Arc<StateDb>, backend: Arc<dyn Backend>, mid: u32, parent_inode: Inode,
-    cache_dir: PathBuf,
-    waiters: HydrationWaiters,
-    tracker: HydrationTracker,
-    base_store: Arc<BaseStore>, sync_config: Arc<SyncConfig>,
+    hydrator: Hydrator, mid: u32, parent_inode: Inode,
     download_window: Option<TransferWindow>,
 ) {
-    let threshold = sync_config.prefetch_threshold_bytes();
+    let threshold = hydrator.sync_config.prefetch_threshold_bytes();
     if threshold == 0 { return; }
     // Bandwidth window: prefetch is speculative — if the user has
     // configured a download window and we're outside it, skip the
@@ -651,7 +712,7 @@ fn spawn_prefetch_small_files(
     }
 
     tokio::spawn(async move {
-        let children = db.list_children(mid, parent_inode).await.unwrap_or_default();
+        let children = hydrator.db.list_children(mid, parent_inode).await.unwrap_or_default();
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
 
         for child in children {
@@ -659,22 +720,15 @@ fn spawn_prefetch_small_files(
             if !child.status.needs_hydration() { continue; }
             if child.size > threshold { continue; }
 
-            let db = Arc::clone(&db);
-            let backend = Arc::clone(&backend);
-            let cache_dir = cache_dir.clone();
-            let waiters = Arc::clone(&waiters);
-            let tracker = tracker.clone();
-            let base_store = Arc::clone(&base_store);
-            let sync_config = Arc::clone(&sync_config);
+            let hydrator = hydrator.clone();
             let sem = Arc::clone(&sem);
-
             tokio::spawn(async move {
                 let Ok(_permit) = sem.acquire().await else { return };
-                if db.set_status(child.inode, SyncStatus::Hydrating).await.is_err() { return; }
-                let _ = do_hydrate(
-                    &db, &backend, &cache_dir, &waiters, &tracker,
-                    &child, &base_store, &sync_config,
-                ).await;
+                match hydrator.db.claim_hydration(child.inode).await {
+                    Ok(true)  => { let _ = do_hydrate(&hydrator, &child).await; }
+                    Ok(false) => {}
+                    Err(e)    => warn!(inode = child.inode, "prefetch: {e}"),
+                }
             });
         }
     });
@@ -777,26 +831,143 @@ fn spawn_prefetch_headers(
     });
 }
 
+/// How far past the downloaded part a read may be and still wait for it.
+/// Beyond that (a player jumping to the end), fetch the range separately.
+const WAIT_AHEAD: u64 = 32 * 1024 * 1024;
+
+async fn read_file(
+    h: &Hydrator, open_files: &DashMap<u64, OpenFile>, inflight: &Arc<DashMap<Inode, ()>>,
+    fh: u64, offset: u64, size: usize,
+) -> Result<Vec<u8>, SyncError> {
+    use std::os::unix::fs::FileExt;
+    let (ino, mut file) = {
+        let e = open_files.get(&fh).ok_or_else(|| SyncError::Fatal(format!("bad fh {fh}")))?;
+        (e.inode, e.file.clone())
+    };
+    let mut misses = 0;
+    let (mut was_hydrating, mut checked) = (false, std::time::Instant::now());
+    loop {
+        if let Some(file) = file {
+            return Ok(write_ops::blocking(move || {
+                let (mut buf, mut n) = (vec![0u8; size], 0);
+                while n < size {
+                    match file.read_at(&mut buf[n..], offset + n as u64)? { 0 => break, k => n += k }
+                }
+                buf.truncate(n);
+                Ok(buf)
+            }).await?);
+        }
+        let row = h.db.get_by_inode(ino).await?.ok_or_else(|| SyncError::NotFound(format!("inode {ino}")))?;
+
+        if let (true, Some(path)) = (row.status.has_local_data(), row.cache_path.clone()) {
+            match write_ops::blocking(move || std::fs::File::open(path)).await {
+                Ok(f) => {
+                    let f = Arc::new(f);
+                    if let Some(mut e) = open_files.get_mut(&fh) { e.file = Some(Arc::clone(&f)); }
+                    file = Some(f);
+                }
+                // Being moved by a folder rename? Look again shortly.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && misses < 10 => {
+                    misses += 1;
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                // The local copy vanished. If it was only a copy, fetch it again.
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound && h.db.claim_eviction(ino).await? => {
+                    warn!(ino, "local copy missing, downloading again");
+                }
+                Err(e) => return Err(SyncError::Io(e)),
+            }
+            continue;
+        }
+        if row.status.has_local_data() {
+            // A conflict copy that exists only in the cloud.
+            return h.backend.download_range(&row.remote_path, offset, size as u64).await;
+        }
+
+        // Header fast path: file managers read the start of every file they
+        // show. For big files, answer that without a full download.
+        let header = h.sync_config.header_prefetch_size_bytes();
+        let small = h.sync_config.auto_hydrate_max_size_bytes().is_none_or(|cap| row.size <= cap);
+        if header > 0 && offset + size as u64 <= header && !small {
+            match header_cache::read_header(&h.cache_dir, ino, offset, size as u64).await {
+                Ok(Some(data)) => return Ok(data),
+                Ok(None) => {}
+                Err(e) => debug!(ino, "header cache read failed, falling through: {e}"),
+            }
+            match h.backend.download_range(&row.remote_path, offset, size as u64).await {
+                Ok(data) => {
+                    if offset == 0 && !data.is_empty()
+                        && !header_cache::header_path(&h.cache_dir, ino).exists()
+                        && inflight.insert(ino, ()).is_none()
+                    {
+                        if let Err(e) = header_cache::write_header(&h.cache_dir, ino, &data).await {
+                            debug!(inode = ino, "lazy header write failed: {e}");
+                        }
+                        inflight.remove(&ino);
+                    }
+                    return Ok(data);
+                }
+                Err(e) => debug!(ino, "header range download failed, downloading the file: {e}"),
+            }
+        }
+
+        if row.status.needs_hydration() {
+            // Already retried several times by the download itself.
+            if was_hydrating { return Err(SyncError::Transient("download failed".into())); }
+            h.start(ino).await?;
+            was_hydrating = true;
+        }
+        if row.size == 0 {
+            // Size unknown (Google documents): can't tell what has arrived.
+            h.ensure_local(ino).await?;
+            continue;
+        }
+        if offset >= row.size { return Ok(Vec::new()); }
+        let len = size.min((row.size - offset) as usize);
+        match h.read_partial(ino, offset, len).await {
+            Ok(data) => return Ok(data),
+            Err(have) if offset > have + WAIT_AHEAD => {
+                match h.backend.download_range(&row.remote_path, offset, len as u64).await {
+                    Ok(data) => return Ok(data),
+                    Err(e) => debug!(ino, "range download failed, waiting for the file: {e}"),
+                }
+            }
+            Err(_) => {}
+        }
+        was_hydrating = true;
+        if checked.elapsed().as_secs() >= 10 {
+            h.recover_orphan(ino).await?;
+            checked = std::time::Instant::now();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 impl Filesystem for StratoFs {
     fn lookup(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEntry) {
         let name_str = match name.to_str() { Some(s) => s.to_owned(), None => { reply.error(libc::EINVAL); return; } };
         let name_log = name_str.clone();
         let (db, backend, cfg, mid) = (Arc::clone(&self.db), Arc::clone(&self.backend), self.cfg.clone(), self.mount_id);
-        let result = self.rt.block_on(async move {
-            if let Some(e) = db.get_by_parent_name(mid, parent, &name_str).await? { return Ok(Some(e)); }
-            if let Some(dir) = db.get_by_inode(parent).await? {
-                if dir.kind == FileKind::Directory && dir.dir_listed.is_none() {
-                    populate_directory(&db, &backend, mid, &dir).await?;
-                    return db.get_by_parent_name(mid, parent, &name_str).await;
+        let ops = Arc::clone(&self.ops);
+        // Off the session thread: listing a cloud folder can take seconds,
+        // and every other request would wait behind it.
+        self.rt.spawn(async move {
+            let result = async {
+                if let Some(e) = db.get_by_parent_name(mid, parent, &name_str).await? { return Ok(Some(e)); }
+                if let Some(dir) = db.get_by_inode(parent).await? {
+                    if dir.kind == FileKind::Directory && dir.dir_listed.is_none() {
+                        populate_directory(&db, &backend, &ops, mid, &dir).await?;
+                        return db.get_by_parent_name(mid, parent, &name_str).await;
+                    }
                 }
+                Ok::<_, anyhow::Error>(None)
+            }.await;
+            match result {
+                Ok(Some(e)) => reply.entry(&cfg.entry_timeout(), &entry_to_attr(&e), 0),
+                Ok(None)    => reply.error(libc::ENOENT),
+                Err(e)      => { error!(parent, name = %name_log, "lookup: {e:#}"); reply.error(libc::EIO); }
             }
-            Ok(None)
         });
-        match result {
-            Ok(Some(e)) => reply.entry(&cfg.entry_timeout(), &entry_to_attr(&e), 0),
-            Ok(None)    => reply.error(libc::ENOENT),
-            Err(e)      => { error!(parent, name = %name_log, "lookup: {e:#}"); reply.error(libc::EIO); }
-        }
     }
 
     fn setattr(
@@ -807,45 +978,20 @@ impl Filesystem for StratoFs {
         _chgtime: Option<SystemTime>, _bkuptime: Option<SystemTime>,
         _flags: Option<u32>, reply: ReplyAttr,
     ) {
-        let (db, cfg, cache_dir) = (Arc::clone(&self.db), self.cfg.clone(), self.cache_dir.clone());
-        let queue = Arc::clone(&self.upload_queue);
-        let result = self.rt.block_on(async {
-            let entry = db.get_by_inode(ino).await?
-                .ok_or_else(|| anyhow::anyhow!("inode {ino}"))?;
-
-            // Handle truncate
-            if let Some(new_size) = size {
-                if let Some(cp) = &entry.cache_path {
-                    let f = tokio::fs::OpenOptions::new().write(true).open(cp).await?;
-                    f.set_len(new_size).await?;
-                    db.set_dirty_size(ino, new_size).await?;
-                } else {
-                    // File not hydrated — create a cache file at the right size
-                    // and record its path on the DB row in the *same* update
-                    // that flips the status to dirty. Without persisting the
-                    // path, the upload queue picks up a dirty row that points
-                    // nowhere and fatal-errors with "dirty but no cache_path"
-                    // — a notification-storm bug seen with Joplin/`O_TRUNC`
-                    // saves on never-hydrated notes.
-                    let cp = cache_dir.join(entry.remote_path.trim_start_matches('/'));
-                    if let Some(p) = cp.parent() {
-                        tokio::fs::create_dir_all(p).await?;
-                    }
-                    let f = tokio::fs::File::create(&cp).await?;
-                    f.set_len(new_size).await?;
-                    db.set_dirty_with_cache_path(ino, &cp, new_size).await?;
+        let (cfg, queue, hydrator) = (self.cfg.clone(), Arc::clone(&self.upload_queue), self.hydrator.clone());
+        self.rt.spawn(async move {
+            let result = async {
+                if let Some(new_size) = size {
+                    write_ops::handle_truncate(ino, new_size, &hydrator, &queue).await?;
                 }
-                queue.enqueue(UploadTrigger::Write { inode: ino }).await;
+                hydrator.db.get_by_inode(ino).await?
+                    .ok_or_else(|| SyncError::NotFound(format!("inode {ino}")))
+            }.await;
+            match result {
+                Ok(e) => reply.attr(&cfg.attr_timeout(), &entry_to_attr(&e)),
+                Err(e) => { error!(ino, "setattr: {e}"); reply.error(errno(&e)); }
             }
-
-            // Re-read to return updated attrs
-            db.get_by_inode(ino).await?
-                .ok_or_else(|| anyhow::anyhow!("inode {ino} gone after setattr"))
         });
-        match result {
-            Ok(e) => reply.attr(&cfg.attr_timeout(), &entry_to_attr(&e)),
-            Err(e) => { error!(ino, "setattr: {e}"); reply.error(libc::EIO); }
-        }
     }
 
     fn getattr(&mut self, _req: &Request<'_>, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
@@ -859,11 +1005,8 @@ impl Filesystem for StratoFs {
 
     fn readdir(&mut self, _req: &Request<'_>, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
         let (db, backend, mid) = (Arc::clone(&self.db), Arc::clone(&self.backend), self.mount_id);
-        let (base_store, sync_config, cache_dir) = (
-            Arc::clone(&self.base_store), Arc::clone(&self.sync_config), self.cache_dir.clone(),
-        );
-        let waiters = Arc::clone(&self.hydration_waiters);
-        let tracker = self.hydration_tracker.clone();
+        let (sync_config, cache_dir) = (Arc::clone(&self.sync_config), self.cache_dir.clone());
+        let (hydrator, ops) = (self.hydrator.clone(), Arc::clone(&self.ops));
         let inflight = Arc::clone(&self.prefetch_inflight);
         let prefetch_sem = Arc::clone(&self.prefetch_sem);
         let focus_dir = Arc::clone(&self.prefetch_focus_dir);
@@ -873,16 +1016,13 @@ impl Filesystem for StratoFs {
         // dirs the user moved past) will see the new value and bail
         // out before doing their rclone-cat.
         focus_dir.store(ino, std::sync::atomic::Ordering::Relaxed);
-        let result = self.rt.block_on(async move {
+        self.rt.spawn(async move {
+        let result = async {
             let dir = db.get_by_inode(ino).await?.ok_or_else(|| anyhow::anyhow!("inode {ino}"))?;
             if dir.dir_listed.is_none() {
-                populate_directory(&db, &backend, mid, &dir).await?;
+                populate_directory(&db, &backend, &ops, mid, &dir).await?;
                 // Prefetch small files in the background
-                spawn_prefetch_small_files(
-                    Arc::clone(&db), Arc::clone(&backend), mid, ino,
-                    cache_dir.clone(), waiters, tracker, base_store, Arc::clone(&sync_config),
-                    download_window,
-                );
+                spawn_prefetch_small_files(hydrator, mid, ino, download_window);
             }
             // Trigger header prefetch on every readdir. Made safe by:
             //   - per-inode `inflight` dedup (DashMap),
@@ -896,7 +1036,7 @@ impl Filesystem for StratoFs {
                 download_window,
             );
             db.list_children(mid, ino).await
-        });
+        }.await;
         match result {
             Err(e) => { error!(ino, "readdir: {e:#}"); reply.error(libc::EIO); }
             Ok(children) => {
@@ -942,229 +1082,53 @@ impl Filesystem for StratoFs {
                 reply.ok();
             }
         }
+        });
     }
 
     fn open(&mut self, _req: &Request<'_>, ino: u64, flags: i32, reply: ReplyOpen) {
-        let (db, backend, cache_dir) = (Arc::clone(&self.db), Arc::clone(&self.backend), self.cache_dir.clone());
-        let (open_files, next_fh, waiters) = (Arc::clone(&self.open_files), Arc::clone(&self.next_fh), Arc::clone(&self.hydration_waiters));
-        let tracker = self.hydration_tracker.clone();
-        let (base_store, sync_config) = (Arc::clone(&self.base_store), Arc::clone(&self.sync_config));
-        let result = self.rt.block_on(async move {
-            let entry = db.get_by_inode(ino).await?.ok_or_else(|| SyncError::NotFound(format!("{ino}")))?;
-
-            let needs_hydration = entry.status.needs_hydration();
-            let is_hydrating = entry.status.is_hydrating();
-            let cache_path = entry.cache_path.clone().unwrap_or_else(|| {
-                cache_dir.join(entry.remote_path.trim_start_matches('/'))
-            });
-
-            // Skip the auto-hydrate kick-off for huge files: a
-            // file-manager open()/read(0,32K) probe should never trigger
-            // a multi-GB background download. Reads past the header
-            // cache will fall back to the existing range-download path,
-            // and the user can `pin` a file (or set
-            // `auto_hydrate_max_size = "0"`) to force full hydration.
-            let auto_hydrate = match sync_config.auto_hydrate_max_size_bytes() {
-                Some(cap) => entry.size <= cap,
-                None      => true,
-            };
-            if needs_hydration && auto_hydrate {
-                // Start download in background — don't block open()
-                db.set_status(ino, SyncStatus::Hydrating).await
-                    .map_err(|e| SyncError::Fatal(e.to_string()))?;
-                let (db2, be2, cd2, w2) = (
-                    Arc::clone(&db), Arc::clone(&backend), cache_dir.clone(), Arc::clone(&waiters),
-                );
-                let tr2 = tracker.clone();
-                let (bs2, sc2) = (Arc::clone(&base_store), Arc::clone(&sync_config));
-                tokio::spawn(async move {
-                    let entry = match db2.get_by_inode(ino).await {
-                        Ok(Some(e)) => e,
-                        _ => return,
-                    };
-                    let _ = do_hydrate(&db2, &be2, &cd2, &w2, &tr2, &entry, &bs2, &sc2).await;
-                });
-            } else if !is_hydrating {
-                // Already cached/dirty — touch LRU
-                if let Err(e) = db.touch_lru(ino).await {
-                    warn!(ino, "touch_lru failed: {e}");
+        let (hydrator, open_files, next_fh) = (self.hydrator.clone(), Arc::clone(&self.open_files), Arc::clone(&self.next_fh));
+        let writer = flags & libc::O_ACCMODE != libc::O_RDONLY;
+        self.rt.spawn(async move {
+            // Registered under the lock, so eviction either sees the handle
+            // or is done before we look at the row.
+            {
+                let _lock = hydrator.open.lock(ino).await;
+                hydrator.open.opened(ino, writer);
+            }
+            let result: Result<u64, SyncError> = async {
+                let entry = hydrator.db.get_by_inode(ino).await?.ok_or_else(|| SyncError::NotFound(format!("{ino}")))?;
+                // Skip the download for huge files: a file manager's
+                // open()/read(0,32K) probe should never start a multi-GB
+                // transfer. The first read past the header starts it (or
+                // `pin`). Also skip it for write-only opens, which are
+                // usually about to replace the content.
+                let write_only = flags & libc::O_ACCMODE == libc::O_WRONLY;
+                let small = hydrator.sync_config.auto_hydrate_max_size_bytes().is_none_or(|cap| entry.size <= cap);
+                if entry.status.needs_hydration() {
+                    if small && !write_only { hydrator.start(ino).await?; }
+                } else if !entry.status.is_hydrating() {
+                    if let Err(e) = hydrator.db.touch_lru(ino).await { warn!(ino, "touch_lru failed: {e}"); }
+                }
+                let fh = next_fh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                open_files.insert(fh, OpenFile { inode: ino, writer, file: None });
+                Ok(fh)
+            }.await;
+            match result {
+                Ok(fh) => reply.opened(fh, 0),
+                Err(e) => {
+                    hydrator.open.closed(ino, writer);
+                    error!(ino, "open: {e}"); reply.error(errno(&e));
                 }
             }
-
-            let fh = next_fh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            open_files.insert(fh, OpenFile {
-                inode: ino,
-                cache_path,
-                remote_path: entry.remote_path.clone(),
-                flags,
-                hydrating: needs_hydration || is_hydrating,
-            });
-            Ok::<u64, SyncError>(fh)
         });
-        match result { Ok(fh) => reply.opened(fh, 0), Err(e) => { error!(ino, "open: {e}"); reply.error(errno(&e)); } }
     }
 
     fn read(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, size: u32, _flags: i32, _lock: Option<u64>, reply: ReplyData) {
-        // Async-spawn instead of block_on. The fuser session loop reads
-        // requests serially on a single thread; if read() blocks until
-        // the work completes, every other FUSE request — including N-1
-        // sibling reads from the same right-click — queues behind it.
-        // Spawning frees the FUSE worker thread immediately so all 11
-        // concurrent sniff reads run in parallel through the rclone
-        // backend instead of serially. Reply is sent from inside the
-        // task once the work completes; ReplyData is Send.
-        let open_files = Arc::clone(&self.open_files);
-        let (db, backend, cache_dir, waiters) = (
-            Arc::clone(&self.db), Arc::clone(&self.backend),
-            self.cache_dir.clone(), Arc::clone(&self.hydration_waiters),
-        );
-        let tracker = self.hydration_tracker.clone();
-        let (base_store, sync_config) = (Arc::clone(&self.base_store), Arc::clone(&self.sync_config));
-        let prefetch_inflight = Arc::clone(&self.prefetch_inflight);
+        // Never block the session thread: it serves every other request.
+        let (hydrator, open_files) = (self.hydrator.clone(), Arc::clone(&self.open_files));
+        let inflight = Arc::clone(&self.prefetch_inflight);
         self.rt.spawn(async move {
-            let result: Result<Vec<u8>, SyncError> = async {
-            let (ino, needs_wait, remote_path) = {
-                let entry = open_files.get(&fh).ok_or_else(|| SyncError::Fatal(format!("bad fh {fh}")))?;
-                (entry.inode, entry.hydrating, entry.remote_path.clone())
-            };
-
-            if needs_wait {
-                // Header cache fast path: file managers (Dolphin / KIO,
-                // Nautilus + thumbnailers) open every selected file and
-                // read 16-64 KiB from offset 0 to sniff MIME / generate
-                // thumbnails. Without this the right-click context menu
-                // blocks for ~3 s × N on rclone-cat round trips. Misses
-                // fall through to the existing range-download path.
-                let header_size = sync_config.header_prefetch_size_bytes();
-                let off = offset.max(0) as u64;
-                let len = size as u64;
-                let read_within_header = header_size > 0
-                    && off.saturating_add(len) <= header_size;
-                if read_within_header {
-                    match header_cache::read_header(&cache_dir, ino, off, len).await {
-                        Ok(Some(data)) => return Ok(data),
-                        Ok(None) => { /* miss — fall through */ }
-                        Err(e) => {
-                            debug!(ino, "header cache read failed, falling through: {e}");
-                        }
-                    }
-                }
-
-                // Check if full hydration has completed since open()
-                if let Ok(Some(fe)) = db.get_by_inode(ino).await {
-                    if fe.status.has_local_data() && !fe.status.is_hydrating() {
-                        // Full download finished — read from cache
-                        if let Some(mut entry) = open_files.get_mut(&fh) {
-                            if let Some(ref cp) = fe.cache_path { entry.cache_path = cp.clone(); }
-                            entry.hydrating = false;
-                        }
-                        let _ = db.touch_lru(ino).await;
-                        // Fall through to normal cache read below
-                    } else {
-                        // If the read is past the header range AND the
-                        // file is still Remote (open()-time auto-hydrate
-                        // was deferred), this is the user actually
-                        // accessing content, not a MIME / thumbnail
-                        // sniff — kick off full hydration now. Reads
-                        // *within* the header range never trigger this:
-                        // they're satisfied by a one-shot range download
-                        // and (below) cached for next time.
-                        if !read_within_header && fe.status == SyncStatus::Remote
-                            && db.set_status(ino, SyncStatus::Hydrating).await.is_ok()
-                        {
-                            let (db2, be2, cd2, w2) = (
-                                Arc::clone(&db), Arc::clone(&backend),
-                                cache_dir.clone(), Arc::clone(&waiters),
-                            );
-                            let tr2 = tracker.clone();
-                            let (bs2, sc2) = (Arc::clone(&base_store), Arc::clone(&sync_config));
-                            tokio::spawn(async move {
-                                let entry = match db2.get_by_inode(ino).await {
-                                    Ok(Some(e)) => e,
-                                    _ => return,
-                                };
-                                let _ = do_hydrate(&db2, &be2, &cd2, &w2, &tr2, &entry, &bs2, &sc2).await;
-                            });
-                        }
-
-                        // Still hydrating — try range download for this read
-                        match backend.download_range(&remote_path, offset as u64, size as u64).await {
-                            Ok(data) => {
-                                // Opportunistic: cache whatever bytes we
-                                // just got so the next sniff at offset 0
-                                // hits the disk instead of the network.
-                                // We deliberately DON'T issue an extra
-                                // fetch to fill out to `header_size` — a
-                                // partial header still serves any sniff
-                                // that asks for ≤ what we cached, and
-                                // the previous "fetch the rest" version
-                                // doubled bandwidth on every cold sniff.
-                                // Dedupe via the inflight set so 11
-                                // simultaneous KIO sniffs on the same
-                                // file don't all spawn writes.
-                                if read_within_header
-                                    && off == 0
-                                    && header_size > 0
-                                    && !data.is_empty()
-                                    && !header_cache::header_path(&cache_dir, ino).exists()
-                                    && prefetch_inflight.insert(ino, ()).is_none()
-                                {
-                                    let cd2 = cache_dir.clone();
-                                    let inflight2 = Arc::clone(&prefetch_inflight);
-                                    let bytes = data.clone();
-                                    tokio::spawn(async move {
-                                        if let Err(e) = header_cache::write_header(
-                                            &cd2, ino, &bytes,
-                                        ).await {
-                                            debug!(inode = ino, "lazy header write failed: {e}");
-                                        } else {
-                                            debug!(inode = ino, len = bytes.len(),
-                                                "lazy header captured from sniff read");
-                                        }
-                                        inflight2.remove(&ino);
-                                    });
-                                }
-                                return Ok(data);
-                            }
-                            Err(SyncError::NotSupported) => {
-                                // Backend doesn't support ranges — fall back to blocking wait
-                                hydrate_if_needed(&db, &backend, &cache_dir, ino, &waiters, &tracker, &base_store, &sync_config).await?;
-                                if let Some(mut entry) = open_files.get_mut(&fh) {
-                                    if let Ok(Some(fe)) = db.get_by_inode(entry.inode).await {
-                                        if let Some(cp) = fe.cache_path { entry.cache_path = cp; }
-                                    }
-                                    entry.hydrating = false;
-                                }
-                                let _ = db.touch_lru(ino).await;
-                            }
-                            Err(e) => {
-                                // Range download failed — fall back to blocking wait
-                                warn!(ino, "range download failed, waiting for full hydration: {e}");
-                                hydrate_if_needed(&db, &backend, &cache_dir, ino, &waiters, &tracker, &base_store, &sync_config).await?;
-                                if let Some(mut entry) = open_files.get_mut(&fh) {
-                                    if let Ok(Some(fe)) = db.get_by_inode(entry.inode).await {
-                                        if let Some(cp) = fe.cache_path { entry.cache_path = cp; }
-                                    }
-                                    entry.hydrating = false;
-                                }
-                                let _ = db.touch_lru(ino).await;
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Normal read from cache file
-            let entry = open_files.get(&fh).ok_or_else(|| SyncError::Fatal(format!("bad fh {fh}")))?;
-            use tokio::io::{AsyncReadExt, AsyncSeekExt};
-            let mut f = tokio::fs::File::open(&entry.cache_path).await.map_err(SyncError::Io)?;
-            f.seek(std::io::SeekFrom::Start(offset as u64)).await.map_err(SyncError::Io)?;
-            let mut buf = vec![0u8; size as usize];
-            let n = f.read(&mut buf).await.map_err(SyncError::Io)?;
-            buf.truncate(n);
-            Ok::<Vec<u8>, SyncError>(buf)
-            }.await;
-            match result {
+            match read_file(&hydrator, &open_files, &inflight, fh, offset.max(0) as u64, size as usize).await {
                 Ok(data) => reply.data(&data),
                 Err(e)   => { error!(fh, "read: {e}"); reply.error(errno(&e)); }
             }
@@ -1172,16 +1136,21 @@ impl Filesystem for StratoFs {
     }
 
     fn write(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, offset: i64, data: &[u8], _wf: u32, _flags: i32, _lock: Option<u64>, reply: ReplyWrite) {
-        let (open_files, db, queue, data) = (Arc::clone(&self.open_files), Arc::clone(&self.db), Arc::clone(&self.upload_queue), data.to_vec());
-        match self.rt.block_on(write_ops::handle_write(fh, offset, &data, &open_files, &db, &queue)) {
-            Ok(n) => reply.written(n), Err(e) => reply.error(e),
-        }
+        let (open_files, hydrator, queue, data) = (Arc::clone(&self.open_files), self.hydrator.clone(), Arc::clone(&self.upload_queue), data.to_vec());
+        self.rt.spawn(async move {
+            match write_ops::handle_write(fh, offset, data, &open_files, &hydrator, &queue).await {
+                Ok(n) => reply.written(n), Err(e) => reply.error(e),
+            }
+        });
     }
 
     fn release(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _flags: i32, _lock: Option<u64>, _flush: bool, reply: ReplyEmpty) {
         let (open_files, db, queue) = (Arc::clone(&self.open_files), Arc::clone(&self.db), Arc::clone(&self.upload_queue));
-        self.rt.block_on(write_ops::handle_release(fh, &open_files, &db, &queue));
-        reply.ok();
+        let open = Arc::clone(&self.hydrator.open);
+        self.rt.spawn(async move {
+            write_ops::handle_release(fh, &open, &open_files, &db, &queue).await;
+            reply.ok();
+        });
     }
 
     fn fsync(&mut self, _req: &Request<'_>, _ino: u64, fh: u64, _datasync: bool, reply: ReplyEmpty) {
@@ -1192,7 +1161,7 @@ impl Filesystem for StratoFs {
     fn create(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, _flags: i32, reply: ReplyCreate) {
         let name_str = match name.to_str() { Some(s) => s.to_owned(), None => { reply.error(libc::EINVAL); return; } };
         let (db, cache_dir, open_files, next_fh, cfg, mid, ignore) = (Arc::clone(&self.db), self.cache_dir.clone(), Arc::clone(&self.open_files), Arc::clone(&self.next_fh), self.cfg.clone(), self.mount_id, Arc::clone(&self.ignore));
-        match self.rt.block_on(write_ops::handle_create(parent, &name_str, mid, &db, &cache_dir, &open_files, &next_fh, &ignore)) {
+        match self.rt.block_on(write_ops::handle_create(parent, &name_str, mid, &db, &cache_dir, &self.hydrator.open, &open_files, &next_fh, &ignore)) {
             Ok((inode, fh)) => {
                 let attr = FileAttr { ino: inode, size: 0, blocks: 0, atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), kind: FileType::RegularFile, perm: 0o644, nlink: 1, uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() }, rdev: 0, blksize: 4096, flags: 0 };
                 self.invalidate_dir_cache(parent);
@@ -1204,8 +1173,8 @@ impl Filesystem for StratoFs {
 
     fn mkdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, _mode: u32, _umask: u32, reply: ReplyEntry) {
         let name_str = match name.to_str() { Some(s) => s.to_owned(), None => { reply.error(libc::EINVAL); return; } };
-        let (db, backend, cfg, mid, ignore) = (Arc::clone(&self.db), Arc::clone(&self.backend), self.cfg.clone(), self.mount_id, Arc::clone(&self.ignore));
-        match self.rt.block_on(write_ops::handle_mkdir(parent, &name_str, mid, &db, &backend, &ignore)) {
+        let (db, ops, cfg, mid, ignore) = (Arc::clone(&self.db), Arc::clone(&self.ops), self.cfg.clone(), self.mount_id, Arc::clone(&self.ignore));
+        match self.rt.block_on(write_ops::handle_mkdir(parent, &name_str, mid, &db, &ops, &ignore)) {
             Ok(inode) => {
                 let attr = FileAttr { ino: inode, size: 0, blocks: 0, atime: SystemTime::now(), mtime: SystemTime::now(), ctime: SystemTime::now(), crtime: SystemTime::now(), kind: FileType::Directory, perm: 0o755, nlink: 2, uid: unsafe { libc::getuid() }, gid: unsafe { libc::getgid() }, rdev: 0, blksize: 4096, flags: 0 };
                 self.invalidate_dir_cache(parent);
@@ -1217,11 +1186,11 @@ impl Filesystem for StratoFs {
 
     fn unlink(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let name_str = match name.to_str() { Some(s) => s.to_owned(), None => { reply.error(libc::EINVAL); return; } };
-        let (db, backend, mid, cache_dir) = (
-            Arc::clone(&self.db), Arc::clone(&self.backend),
+        let (db, ops, mid, cache_dir) = (
+            Arc::clone(&self.db), Arc::clone(&self.ops),
             self.mount_id, self.cache_dir.clone(),
         );
-        match self.rt.block_on(write_ops::handle_unlink(parent, &name_str, mid, &db, &backend, &cache_dir)) {
+        match self.rt.block_on(write_ops::handle_unlink(parent, &name_str, mid, &db, &ops, &cache_dir)) {
             Ok(()) => { self.invalidate_dir_cache(parent); reply.ok(); }
             Err(e) => reply.error(e),
         }
@@ -1229,8 +1198,18 @@ impl Filesystem for StratoFs {
 
     fn rmdir(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, reply: ReplyEmpty) {
         let name_str = match name.to_str() { Some(s) => s.to_owned(), None => { reply.error(libc::EINVAL); return; } };
-        let (db, backend, mid) = (Arc::clone(&self.db), Arc::clone(&self.backend), self.mount_id);
-        match self.rt.block_on(write_ops::handle_rmdir(parent, &name_str, mid, &db, &backend)) {
+        let (db, backend, ops, mid) = (Arc::clone(&self.db), Arc::clone(&self.backend), Arc::clone(&self.ops), self.mount_id);
+        let result = self.rt.block_on(async {
+            // A folder nobody has opened yet looks empty here but may not be.
+            if let Ok(Some(dir)) = db.get_by_parent_name(mid, parent, &name_str).await {
+                if dir.kind == FileKind::Directory && dir.dir_listed.is_none() {
+                    populate_directory(&db, &backend, &ops, mid, &dir).await
+                        .map_err(|e| { error!("rmdir: {e:#}"); libc::EIO })?;
+                }
+            }
+            write_ops::handle_rmdir(parent, &name_str, mid, &db, &ops).await
+        });
+        match result {
             Ok(()) => { self.invalidate_dir_cache(parent); reply.ok(); }
             Err(e) => reply.error(e),
         }
@@ -1238,11 +1217,11 @@ impl Filesystem for StratoFs {
 
     fn rename(&mut self, _req: &Request<'_>, parent: u64, name: &OsStr, new_parent: u64, new_name: &OsStr, _flags: u32, reply: ReplyEmpty) {
         let (n, nn) = match (name.to_str(), new_name.to_str()) { (Some(a), Some(b)) => (a.to_owned(), b.to_owned()), _ => { reply.error(libc::EINVAL); return; } };
-        let (db, backend, mid, cache_dir) = (
-            Arc::clone(&self.db), Arc::clone(&self.backend),
+        let (db, ops, mid, cache_dir) = (
+            Arc::clone(&self.db), Arc::clone(&self.ops),
             self.mount_id, self.cache_dir.clone(),
         );
-        match self.rt.block_on(write_ops::handle_rename(parent, &n, new_parent, &nn, mid, &db, &backend, &cache_dir)) {
+        match self.rt.block_on(write_ops::handle_rename(parent, &n, new_parent, &nn, mid, &db, &ops, &self.hydrator.open, &cache_dir)) {
             Ok(()) => {
                 self.invalidate_dir_cache(parent);
                 if new_parent != parent { self.invalidate_dir_cache(new_parent); }
@@ -1375,29 +1354,29 @@ pub async fn ensure_root(db: &Arc<StateDb>, mount_id: u32) -> anyhow::Result<()>
 
 pub fn mount(
     mount_name: &str, mount_id: u32, mount_path: &std::path::Path,
-    cache_dir: PathBuf, db: Arc<StateDb>, backend: Arc<dyn Backend>,
+    hydrator: Hydrator, ops: Arc<RemoteOps>,
     upload_queue: Arc<UploadQueue>,
-    base_store: Arc<BaseStore>, sync_config: Arc<SyncConfig>,
     cfg: FuseConfig, rt: Handle,
-    hydration_waiters: HydrationWaiters,
-    hydration_tracker: HydrationTracker,
     download_window: Option<TransferWindow>,
     ignore: Arc<GlobSet>,
 ) -> anyhow::Result<()> {
     use fuser::MountOption;
     use std::os::unix::fs::PermissionsExt;
+    let Hydrator { cache_dir, db, backend, base_store, sync_config, .. } = hydrator.clone();
     let partial_dir = cache_dir.join(".meta").join("partial");
     std::fs::create_dir_all(&partial_dir)?;
     // Restrict partial dir to owner-only (prevents symlink attacks by other users)
     std::fs::set_permissions(&partial_dir, std::fs::Permissions::from_mode(0o700))?;
-    std::fs::create_dir_all(mount_path)?;
+    clear_dead_mount(mount_path);
+    std::fs::create_dir_all(mount_path)
+        .with_context(|| format!("create mount point {mount_path:?}"))?;
     let notifier_slot = Arc::new(OnceLock::new());
     let fs = StratoFs {
         mount_id, mount_name: mount_name.to_owned(), db, backend, base_store,
         sync_config, cache_dir, cfg: cfg.clone(), rt,
         open_files: Arc::new(DashMap::new()),
         next_fh: Arc::new(AtomicU64::new(1)),
-        hydration_waiters, hydration_tracker, download_window, upload_queue, ignore,
+        hydrator, ops, download_window, upload_queue, ignore,
         notifier: Arc::clone(&notifier_slot),
         prefetch_inflight: Arc::new(DashMap::new()),
         // Header prefetch concurrency. Each rclone-cat call is dominated
@@ -1420,6 +1399,20 @@ pub fn mount(
     let _ = notifier_slot.set(session.notifier());
     session.run()?;
     Ok(())
+}
+
+/// If a previous daemon was killed, its mount can be left behind: present,
+/// but answering everything with "Transport endpoint is not connected".
+/// Mounting over it fails, so detach it first. A working mount is left alone.
+fn clear_dead_mount(path: &Path) {
+    let dead = std::fs::metadata(path).is_err_and(|e| e.raw_os_error() == Some(libc::ENOTCONN));
+    if !dead { return; }
+    warn!(?path, "removing a mount left behind by a killed daemon");
+    match std::process::Command::new("fusermount3").arg("-uz").arg(path).status() {
+        Ok(s) if s.success() => {}
+        Ok(s)  => error!(?path, "fusermount3 -uz failed: {s}"),
+        Err(e) => error!(?path, "fusermount3 -uz: {e}"),
+    }
 }
 
 #[cfg(test)]
@@ -1460,6 +1453,23 @@ mod hydrate_tests {
         (db, backend, mock, base, sync, dir, mount_id)
     }
 
+    /// Claim and run one download, the way `Hydrator::start` does.
+    #[allow(clippy::too_many_arguments)]
+    async fn test_hydrate(
+        db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &Path,
+        waiters: &HydrationWaiters, tracker: &HydrationTracker, entry: &FileEntry,
+        base: &Arc<BaseStore>, sync: &Arc<SyncConfig>,
+    ) -> Result<(), SyncError> {
+        let h = Hydrator {
+            db: Arc::clone(db), backend: Arc::clone(backend), cache_dir: cache_dir.to_path_buf(),
+            waiters: Arc::clone(waiters), tracker: tracker.clone(),
+            base_store: Arc::clone(base), sync_config: Arc::clone(sync), open: Arc::default(),
+            slots: Arc::new(tokio::sync::Semaphore::new(4)), retry_pause: std::time::Duration::ZERO,
+        };
+        db.claim_hydration(entry.inode).await.unwrap();
+        do_hydrate(&h, entry).await
+    }
+
     #[tokio::test]
     async fn do_hydrate_success_records_health_recovery() {
         let (db, backend, mock, base, sync, dir, mid) = setup().await;
@@ -1481,7 +1491,7 @@ mod hydrate_tests {
         let entry = db.get_by_inode(inode).await.unwrap().unwrap();
         let waiters = Arc::new(DashMap::new());
         let cache_dir = dir.path().to_path_buf();
-        do_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync)
+        test_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync)
             .await.expect("hydrate must succeed for seeded file");
 
         let h = db.get_mount_health(mid).await.unwrap();
@@ -1511,7 +1521,7 @@ mod hydrate_tests {
         let entry = db.get_by_inode(inode).await.unwrap().unwrap();
         let waiters = Arc::new(DashMap::new());
         let cache_dir = dir.path().to_path_buf();
-        let res = do_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
+        let res = test_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
         assert!(res.is_err(), "hydrate must fail when backend errors");
 
         let h = db.get_mount_health(mid).await.unwrap();
@@ -1555,7 +1565,7 @@ mod hydrate_tests {
         let entry = db.get_by_inode(inode).await.unwrap().unwrap();
         let waiters = Arc::new(DashMap::new());
         let cache_dir = dir.path().to_path_buf();
-        let res = do_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
+        let res = test_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
         assert!(matches!(res, Err(SyncError::NotFound(_))),
             "stale-path hydrate must return NotFound (so FUSE replies ENOENT, not EAGAIN); got {res:?}");
 
@@ -1588,7 +1598,7 @@ mod hydrate_tests {
         let entry = db.get_by_inode(inode).await.unwrap().unwrap();
         let waiters = Arc::new(DashMap::new());
         let cache_dir = dir.path().to_path_buf();
-        let res = do_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
+        let res = test_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
         assert!(res.is_err(), "hydrate fails when download fails");
         // Critical: the row survives so the next read can retry. If we
         // pruned it, a transient server-side glitch would wipe the
@@ -1618,7 +1628,7 @@ mod hydrate_tests {
         let waiters = Arc::new(DashMap::new());
         let tracker = HydrationTracker::default();
         let cache_dir = dir.path().to_path_buf();
-        do_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync)
+        test_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync)
             .await.expect("must succeed");
 
         assert!(!tracker.in_flight.contains_key(&inode),
@@ -1652,7 +1662,7 @@ mod hydrate_tests {
         let waiters = Arc::new(DashMap::new());
         let tracker = HydrationTracker::default();
         let cache_dir = dir.path().to_path_buf();
-        let res = do_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
+        let res = test_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
         assert!(res.is_err(), "expected transient failure");
 
         assert!(!tracker.in_flight.contains_key(&inode),
@@ -1684,7 +1694,7 @@ mod hydrate_tests {
         let tracker = HydrationTracker::default();
         let cache_dir = dir.path().to_path_buf();
 
-        let _ = do_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
+        let _ = test_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
         assert_eq!(tracker.attempts.get(&inode).map(|r| *r), Some(1));
 
         // Reset DB status to Remote (the real flow does this in the err
@@ -1692,7 +1702,7 @@ mod hydrate_tests {
         // the previous call changed it).
         let _ = db.set_status(inode, SyncStatus::Remote).await;
 
-        let _ = do_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
+        let _ = test_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
         assert_eq!(tracker.attempts.get(&inode).map(|r| *r), Some(2),
             "second failed do_hydrate must bump attempt to 2");
     }
@@ -1717,7 +1727,7 @@ mod hydrate_tests {
         let waiters = Arc::new(DashMap::new());
         let tracker = HydrationTracker::default();
         let cache_dir = dir.path().to_path_buf();
-        let _ = do_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
+        let _ = test_hydrate(&db, &backend, &cache_dir, &waiters, &tracker, &entry, &base, &sync).await;
 
         assert!(!tracker.first_started.contains_key(&inode),
             "stale-path prune is terminal — first_started must clear");
@@ -1759,7 +1769,7 @@ mod hydrate_tests {
         let entry = db.get_by_inode(inode).await.unwrap().unwrap();
         let waiters = Arc::new(DashMap::new());
         let cache_dir = dir.path().to_path_buf();
-        let res = do_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
+        let res = test_hydrate(&db, &backend, &cache_dir, &waiters, &HydrationTracker::default(), &entry, &base, &sync).await;
         assert!(res.is_err(), "hydrate fails when download fails NotFound");
 
         // The row survives (stat said it's there), AND the stat-

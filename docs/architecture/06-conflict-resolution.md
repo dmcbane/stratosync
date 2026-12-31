@@ -25,8 +25,10 @@ True conflicts are detected at two points:
 **A. Upload time (optimistic lock failure)**  
 When uploading, we check the remote ETag. If `remote_etag != known_etag`, a concurrent edit happened.
 
+Before calling it a conflict we compare checksums: if the remote already holds exactly our bytes (our own upload whose confirmation got lost), there is none.
+
 **B. Remote poll time**  
-When the poller sees a changed ETag on a file we have marked DIRTY or UPLOADING, a conflict is pre-emptively detected before the upload even starts.
+Not implemented. The poller leaves the ETag of DIRTY, UPLOADING and CONFLICT rows alone, so that the upload-time check still sees the difference.
 
 ---
 
@@ -49,7 +51,8 @@ Steps:
 2. BUILD conflict filename
    stem = remote_path.file_stem()       // "report"
    ext  = remote_path.extension()       // "pdf"
-   ts   = now().format("%Y%m%dT%H%M%SZ") // "20250315T142301Z"
+   ts   = mtime(local_path).format("%Y%m%dT%H%M%SZ") // "20250315T142301Z"
+                                        // not now(): a retry reuses the name
    hash = local_content_sha256()[..8]   // "a3f2e1b9"
 
    conflict_name = "{stem}.conflict.{ts}.{hash}.{ext}"
@@ -68,7 +71,7 @@ Steps:
    Update file_index: etag=remote_etag, status=CACHED
 
 5. INSERT a new file_index row for the conflict file
-   (same parent_inode, kind=file, status=CACHED, name=conflict_name)
+   (same parent_inode, kind=file, status=CONFLICT, no cache_path)
 
 6. NOTIFY the user
    - emit a desktop notification via libnotify / notify-send
@@ -232,3 +235,140 @@ $ stratosync conflicts cleanup [--dry-run]
   false-positive). Has a stat-based fast path before the byte-compare and
   shows live per-entry progress. `--dry-run` reports what would be removed
   without modifying anything.
+
+---
+
+## Design: resolve now or later
+
+**Status: proposed, not implemented.** Today the remote version always takes
+the file's name, the local version becomes a conflict copy, and the user is
+told afterwards. This design asks first.
+
+### What the user sees
+
+When a conflict is found, a notification offers the choice:
+
+> **report.pdf was changed here and in the cloud**
+> Here: today 14:23, 1.2 MB. Cloud: today 14:20, 1.1 MB.
+> [Keep mine] [Keep cloud] [Keep both] [Decide later]
+
+- **Decide later**, closing the notification, not answering, and having no
+  desktop session all mean the same: the conflict waits. Nothing is decided
+  by a timeout.
+- While it waits, the file in the mount stays **the user's own version** and
+  can be read and edited. Its name doesn't change.
+- Waiting conflicts are listed in the tray, the dashboard and
+  `stratosync conflicts`, and can be resolved from there at any time.
+- Several conflicts within a few seconds give one notification ("12 files
+  were changed in both places") with [Review] and [Decide later]. Choices can
+  be applied to all listed files.
+- Reminders: once a day while anything is waiting. Never one per poll.
+
+Text files that merge cleanly are still merged without asking when
+`text_conflict_strategy = "merge"`.
+
+```toml
+[daemon.sync]
+on_conflict = "ask"               # or "keep_both": today's behaviour
+conflict_reminder = "24h"         # "0" turns reminders off
+```
+
+```
+stratosync conflicts                              # list, oldest first
+stratosync conflicts resolve PATH --keep mine|cloud|both
+stratosync conflicts resolve --all --keep both
+```
+
+`keep-local`, `keep-remote` and `merge` stay as shorthands.
+
+### Rules
+
+1. **Nothing is lost while undecided.** Before asking, upload the local
+   version to `.stratosync-conflicts/` (steps 2-3 of the algorithm above).
+   A disk failure while a conflict waits then loses nothing. Edits made
+   while waiting refresh this copy, using the normal upload delay.
+2. **Nothing else waits.** A conflict must not hold up other files.
+3. **A choice applies to what was shown.** If the cloud version changed
+   again since the question was asked, don't act on the answer: show the new
+   details and ask again.
+4. **Waiting survives restarts**, because it is stored in the state DB.
+
+### State
+
+The original row gets status `conflict` and keeps its `cache_path`. That
+separates it from the row of a conflict *copy*, which has none. Details go in
+a new table:
+
+```sql
+CREATE TABLE conflicts (
+    inode        INTEGER PRIMARY KEY REFERENCES file_index(inode) ON DELETE CASCADE,
+    base_etag    TEXT,              -- version the local edit started from
+    remote_etag  TEXT,              -- cloud version shown to the user;
+    remote_size  INTEGER,           --   NULL etag: deleted in the cloud
+    remote_mtime INTEGER,
+    copy_path    TEXT NOT NULL,     -- in .stratosync-conflicts/
+    detected_at  INTEGER NOT NULL,
+    reminded_at  INTEGER            -- NULL: not asked yet
+);
+```
+
+Every part of the daemon has to respect the waiting state:
+
+| Part | Behaviour for a waiting file |
+|------|------------------------------|
+| Read | Serve the local version. |
+| Write, truncate | Allowed. Status stays `conflict`; only the copy is refreshed. |
+| Upload queue | Never upload to the original path. |
+| Poller | Update `conflicts.remote_*` only. If the cloud now has the same bytes as the local file, close the conflict. |
+| Deleted in the cloud | Keep the local file; record it as "deleted there". |
+| Eviction, `cache clear` | Skip: this may be the newest version. |
+| Rename | Allowed. The cloud file keeps its old name until the choice is made. |
+| Delete | Counts as choosing "keep cloud", so the file comes back. |
+
+Already in place since 0.13.0-beta.23: the poller, full-listing cleanup and
+eviction leave `conflict` rows alone. Before that, a waiting file would have
+become `stale` and been overwritten by the next open. **Still missing:** a
+write currently turns any row `dirty`, which would upload over the cloud
+version, so this must change before `conflict` rows may hold local content.
+
+### Applying a choice
+
+The daemon does this, as a new IPC request. The CLI, tray and notification
+only send it. (Today the CLI transfers files itself, which can race the
+daemon.)
+
+| Choice | Steps |
+|--------|-------|
+| Keep mine | Upload with `if_match = remote_etag`, then delete the copy. |
+| Keep cloud | Download to a temporary file, check the etag, swap it in, then delete the copy. |
+| Keep both | As "keep cloud", but leave the copy and give it its own row. This is today's result. |
+
+The `conflicts` row is removed last, so an interrupted choice can be repeated.
+A failure leaves the conflict waiting and says so. "Keep mine" can keep the
+replaced cloud version through file versioning, if that is enabled.
+
+### Notifications
+
+`notify-send --action` (libnotify 0.7.10 or later) prints the chosen action
+and waits, so each question needs a background task that ends with the
+daemon. Without action support, show a plain notification that names the tray
+and the CLI.
+
+### Order of work
+
+1. State table, rules above, IPC request, CLI `resolve`; opt-in through
+   `on_conflict = "ask"`.
+2. Notification buttons, grouping and reminders.
+3. Tray and dashboard lists with the same four choices.
+4. Make `ask` the default.
+
+Tests needed in `tests/transfer-lab`: decide later, then restart, then each
+choice; edits while waiting; the cloud version changing between question and
+answer; the cloud file deleted while waiting; 50 conflicts at once; and other
+files still syncing meanwhile.
+
+### Open questions
+
+- Is refreshing the safety copy (rule 1) worth it for multi-gigabyte files,
+  or should there be a size limit above which only this computer has it?
+- Should "delete" while waiting ask, instead of meaning "keep cloud"?

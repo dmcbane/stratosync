@@ -159,6 +159,11 @@ impl RemotePoller {
         debug!(mount_id = self.mount_id, "polling remote");
 
         // ── Phase 1: Fetch remote listing and DB snapshot ────────────────────
+        // What we change from here on may be missing from the listing, or
+        // still be in it. Don't let that undo our own work.
+        let listing_started = SystemTime::now().duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64).unwrap_or(0);
+        let deleting_before = self.db.active_tombstones(self.mount_id).await?;
         let remote_result = self.backend.list_recursive("/").await;
         let remote_files = remote_result?;
 
@@ -174,8 +179,8 @@ impl RemotePoller {
         let generation = self.db.get_poll_generation(self.mount_id).await? + 1;
 
         // Load active tombstones for filtering
-        let tombstones = self.db.active_tombstones(self.mount_id).await
-            .unwrap_or_default();
+        let mut tombstones = self.db.active_tombstones(self.mount_id).await?;
+        tombstones.extend(deleting_before);
 
         // ── Phase 2: Diff remote against DB ──────────────────────────────────
         let mut to_upsert: Vec<&RemoteMetadata> = Vec::new();
@@ -218,6 +223,9 @@ impl RemotePoller {
             }
 
             match db_snapshot.get(&meta.path) {
+                Some(snap) if snap.local_change_at >= listing_started => {
+                    unchanged_inodes.push(snap.inode);
+                }
                 Some(snap) => {
                     // Entry exists in DB — check if content changed
                     if snap.etag.as_deref() == meta.etag.as_deref()
@@ -315,7 +323,9 @@ impl RemotePoller {
         self.db.batch_mark_generation(&unchanged_inodes, generation).await?;
 
         // Detect and remove entries absent from remote listing
-        let deleted = self.db.delete_stale_entries(self.mount_id, generation).await?;
+        let deleted = self.db.delete_stale_entries_before(
+            self.mount_id, generation, listing_started,
+        ).await?;
         if !deleted.is_empty() {
             for &(inode, ref path, ref cache_path) in &deleted {
                 info!(inode, path = %path, "remote deletion detected");
@@ -429,8 +439,7 @@ impl RemotePoller {
         }
 
         // Load tombstones for filtering
-        let tombstones = self.db.active_tombstones(self.mount_id).await
-            .unwrap_or_default();
+        let tombstones = self.db.active_tombstones(self.mount_id).await?;
 
         // Load current DB state for parent resolution
         let db_snapshot = self.db.snapshot_remote_index(self.mount_id).await?;

@@ -20,6 +20,8 @@ pub struct RemoteSnapshot {
     pub etag:   Option<String>,
     pub size:   u64,
     pub status: SyncStatus,
+    /// Unix time of our own last change to this row.
+    pub local_change_at: i64,
 }
 
 // ── DB wrapper ────────────────────────────────────────────────────────────────
@@ -154,8 +156,8 @@ impl StateDb {
         conn.execute(
             "INSERT INTO file_index
                (mount_id, parent_inode, name, remote_path, kind, size, mtime,
-                etag, status, cache_path, cache_size)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                etag, status, cache_path, cache_size, local_change_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, unixepoch())",
             params![
                 entry.mount_id,
                 entry.parent,
@@ -184,6 +186,46 @@ impl StateDb {
         self.batch_upsert_remote_files_gen(mount_id, parent, entries, 0).await
     }
 
+    /// Store the listing of one folder, requested at `listed_at` (unix time).
+    /// Skipped if the folder was renamed meanwhile; rows changed since then
+    /// are newer than the listing and keep their state. A full listing
+    /// running at the same time will not take these rows for deleted.
+    pub async fn store_dir_listing(
+        &self, mount_id: u32, dir: &FileEntry, entries: &[RemoteChildRow], listed_at: i64,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction()?;
+        let same: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_index WHERE inode=?1 AND remote_path=?2)",
+            params![dir.inode as i64, dir.remote_path], |r| r.get(0),
+        )?;
+        if !same { return Ok(()); }
+        for (name, remote_path, kind, size, mtime, etag) in entries {
+            tx.execute(
+                "INSERT INTO file_index
+                   (mount_id, parent_inode, name, remote_path, kind, size, mtime, etag, status, local_change_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'remote', unixepoch())
+                 ON CONFLICT(mount_id, remote_path) DO UPDATE SET
+                   parent_inode = excluded.parent_inode, name = excluded.name, kind = excluded.kind,
+                   size = excluded.size, mtime = excluded.mtime, etag = excluded.etag,
+                   local_change_at = excluded.local_change_at,
+                   status = CASE
+                     WHEN status IN ('remote','hydrating') THEN status
+                     WHEN status = 'cached' AND (etag IS excluded.etag
+                          OR (size = excluded.size AND mtime = excluded.mtime
+                              AND length(etag) != length(excluded.etag))) THEN status
+                     ELSE 'stale'
+                   END
+                 WHERE local_change_at < ?9 AND status NOT IN ('dirty','uploading','conflict')",
+                params![mount_id, dir.inode as i64, name, remote_path, kind.as_str(),
+                        *size as i64, to_unix(*mtime), etag.as_deref(), listed_at],
+            )?;
+        }
+        tx.execute("UPDATE file_index SET dir_listed = unixepoch() WHERE inode = ?1", params![dir.inode as i64])?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// Batch upsert with explicit poll_generation.
     pub async fn batch_upsert_remote_files_gen(
         &self,
@@ -207,14 +249,16 @@ impl StateDb {
                            parent_inode    = excluded.parent_inode,
                            name            = excluded.name,
                            kind            = excluded.kind,
-                           size            = excluded.size,
-                           mtime           = excluded.mtime,
-                           etag            = excluded.etag,
-                           poll_generation = excluded.poll_generation,
-                           status          = CASE
-                             WHEN status IN ('dirty','uploading') THEN status
-                             ELSE 'stale'
-                           END",
+                           size  = CASE WHEN status IN ('dirty','uploading','conflict') THEN size  ELSE excluded.size  END,
+               mtime = CASE WHEN status IN ('dirty','uploading','conflict') THEN mtime ELSE excluded.mtime END,
+               etag  = CASE WHEN status IN ('dirty','uploading','conflict') THEN etag  ELSE excluded.etag  END,
+               poll_generation = excluded.poll_generation, status = CASE
+                 WHEN status IN ('dirty','uploading','conflict','hydrating') THEN status
+                 WHEN status = 'cached' AND (etag IS excluded.etag
+                      OR (size = excluded.size AND mtime = excluded.mtime
+                          AND length(etag) != length(excluded.etag))) THEN status
+                 ELSE 'stale'
+               END",
                         params![
                             mount_id, parent as i64, name, remote_path,
                             kind.as_str(), *size as i64, to_unix(*mtime), etag.as_deref(),
@@ -405,28 +449,235 @@ impl StateDb {
         etag:       Option<&str>,
         mtime:      SystemTime,
         size:       u64,
-    ) -> Result<()> {
+    ) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        // The new etag is recorded either way: it is what the cloud now
+        // has. But a write that landed mid-upload flipped the row back to
+        // `dirty`; its size must stay, and it must be uploaded again.
+        conn.execute(
+            "UPDATE file_index
+             SET etag=?2, mtime=?3, cache_mtime=unixepoch(), local_change_at=unixepoch(),
+                 cache_size = CASE WHEN status='dirty' THEN cache_size ELSE ?1 END,
+                 size       = CASE WHEN status='dirty' THEN size       ELSE ?4 END,
+                 status     = CASE WHEN status='dirty' THEN status     ELSE 'cached' END
+             WHERE inode = ?5",
+            params![cache_size as i64, etag, to_unix(mtime), size as i64, inode as i64],
+        )?;
+        conn.execute(
+            "INSERT INTO cache_lru (inode, last_access)
+             SELECT inode, unixepoch() FROM file_index WHERE inode=?1
+             ON CONFLICT(inode) DO UPDATE SET last_access=unixepoch()",
+            params![inode as i64],
+        )?;
+        let dirty = conn.query_row(
+            "SELECT status='dirty' FROM file_index WHERE inode=?1",
+            params![inode as i64], |r| r.get(0),
+        ).optional()?.unwrap_or(false);
+        Ok(!dirty)
+    }
+
+    /// Take ownership of downloading this file. False if someone else is
+    /// already downloading it, or it has local content.
+    pub async fn claim_hydration(&self, inode: Inode) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        Ok(conn.execute(
+            "UPDATE file_index SET status='hydrating'
+             WHERE inode=?1 AND status IN ('remote','stale')",
+            params![inode as i64],
+        )? > 0)
+    }
+
+    /// Give up a download claim. Leaves any other status alone, so a local
+    /// write that landed meanwhile stays dirty.
+    pub async fn release_hydration(&self, inode: Inode) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
             "UPDATE file_index
-             SET status='cached', cache_size=?1,
-                 etag=?2, mtime=?3, size=?4, cache_mtime=unixepoch()
-             WHERE inode = ?5",
-            params![
-                cache_size as i64,
-                etag,
-                to_unix(mtime),
-                size as i64,
-                inode as i64,
-            ],
-        )?;
-        conn.execute(
-            "INSERT INTO cache_lru (inode, last_access) VALUES (?1, unixepoch())
-             ON CONFLICT(inode) DO UPDATE SET last_access=unixepoch()",
+             SET status = CASE WHEN cache_path IS NULL THEN 'remote' ELSE 'stale' END
+             WHERE inode=?1 AND status='hydrating'",
             params![inode as i64],
         )?;
         Ok(())
     }
+
+    /// Record a finished download. False if the row is no longer waiting
+    /// for one (a local write or a deletion won). If the cloud version
+    /// changed while downloading, the row becomes `stale`, not `cached`.
+    pub async fn finish_hydration(
+        &self, inode: Inode, cache_path: &Path, size: u64, started_with_etag: Option<&str>,
+    ) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let n = conn.execute(
+            "UPDATE file_index
+             SET status = CASE WHEN etag IS ?4 THEN 'cached' ELSE 'stale' END,
+                 cache_path=?1, cache_size=?2, size=?2, cache_mtime=unixepoch()
+             WHERE inode=?3 AND status='hydrating'",
+            params![cache_path.to_str(), size as i64, inode as i64, started_with_etag],
+        )?;
+        if n > 0 {
+            conn.execute(
+                "INSERT INTO cache_lru (inode, last_access) VALUES (?1, unixepoch())
+                 ON CONFLICT(inode) DO UPDATE SET last_access=unixepoch()",
+                params![inode as i64],
+            )?;
+        }
+        Ok(n > 0)
+    }
+
+    /// Begin uploading. False if there is nothing to upload.
+    pub async fn claim_upload(&self, inode: Inode) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        Ok(conn.execute(
+            "UPDATE file_index SET status='uploading', upload_tried=1
+             WHERE inode=?1 AND status IN ('dirty','uploading')",
+            params![inode as i64],
+        )? > 0)
+    }
+
+    pub async fn upload_tried(&self, inode: Inode) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        Ok(conn.query_row("SELECT upload_tried FROM file_index WHERE inode=?1",
+            params![inode as i64], |r| r.get(0)).optional()?.unwrap_or(false))
+    }
+
+    /// Finish an upload attempt that didn't work: `uploading` -> `dirty`.
+    pub async fn release_upload(&self, inode: Inode) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE file_index SET status='dirty' WHERE inode=?1 AND status='uploading'",
+            params![inode as i64],
+        )?;
+        Ok(())
+    }
+
+    /// Give up the local copy of a clean file. False if it isn't clean.
+    pub async fn claim_eviction(&self, inode: Inode) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        let n = conn.execute(
+            "UPDATE file_index
+             SET status='remote', cache_path=NULL, cache_size=NULL, cache_mtime=NULL
+             WHERE inode=?1 AND status IN ('cached','stale')",
+            params![inode as i64],
+        )?;
+        if n > 0 {
+            conn.execute("DELETE FROM cache_lru WHERE inode=?1", params![inode as i64])?;
+        }
+        Ok(n > 0)
+    }
+
+    // ── Pending remote operations ────────────────────────────────────────────
+    //
+    // Folder creation, deletes and renames are recorded here before they
+    // are attempted, so they survive failures and restarts and run in order.
+
+    pub async fn push_remote_op(
+        &self, mount_id: u32, op: &str, path: &str, dest: Option<&str>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "INSERT INTO sync_queue (mount_id, op, remote_path, remote_dest) VALUES (?1,?2,?3,?4)",
+            params![mount_id, op, path, dest],
+        )?;
+        Ok(())
+    }
+
+    /// Oldest first.
+    pub async fn pending_remote_ops(&self, mount_id: u32, limit: usize) -> Result<Vec<RemoteOp>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "SELECT id, op, remote_path, remote_dest, attempt, MAX(0, next_attempt - unixepoch())
+             FROM sync_queue WHERE mount_id=?1 AND op != 'upload' ORDER BY id LIMIT ?2",
+        )?;
+        let ops = stmt.query_map(params![mount_id, limit as i64], |r| Ok(RemoteOp {
+            id: r.get(0)?, op: r.get(1)?, path: r.get(2)?, dest: r.get(3)?,
+            attempt: r.get(4)?, wait_secs: r.get::<_, i64>(5)? as u64,
+        }))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ops)
+    }
+
+    /// Does an unfinished operation involve this path, a folder above it,
+    /// or something inside it?
+    pub async fn has_pending_op(&self, mount_id: u32, path: &str) -> Result<bool> {
+        Ok(self.pending_remote_ops(mount_id, usize::MAX >> 1).await?
+            .iter().any(|o| o.touches(path)))
+    }
+
+    /// Mark a renamed file, or files in a renamed folder, for upload.
+    /// Used when the cloud turned out not to have the original.
+    pub async fn mark_dirty_at(&self, mount_id: u32, path: &str) -> Result<Vec<Inode>> {
+        let conn = self.conn.lock().await;
+        let mut stmt = conn.prepare(
+            "UPDATE file_index SET status='dirty', etag=NULL
+             WHERE mount_id=?1 AND kind='file' AND status='cached' AND cache_path IS NOT NULL
+               AND (remote_path=?2 OR substr(remote_path,1,length(?2)+1)=?2||'/')
+             RETURNING inode",
+        )?;
+        let v = stmt.query_map(params![mount_id, path], |r| r.get::<_, i64>(0).map(|i| i as u64))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(v)
+    }
+
+    /// Another row whose local copy is stored at this path, if any.
+    pub async fn cache_path_owner(&self, mount_id: u32, path: &Path) -> Result<Option<Inode>> {
+        let conn = self.conn.lock().await;
+        conn.query_row(
+            "SELECT inode FROM file_index WHERE mount_id=?1 AND cache_path=?2 LIMIT 1",
+            params![mount_id, path.to_str()], |r| r.get::<_, i64>(0).map(|i| i as u64),
+        ).optional().map_err(Into::into)
+    }
+
+    /// Record which cloud version a not yet uploaded file is meant to
+    /// replace, so its upload can still notice someone else's change.
+    pub async fn set_base_etag(&self, mount_id: u32, path: &str, etag: Option<&str>) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE file_index SET etag=?3 WHERE mount_id=?1 AND remote_path=?2 AND status='dirty'",
+            params![mount_id, path, etag],
+        )?;
+        Ok(())
+    }
+
+    /// Record that we just changed something at this path in the cloud.
+    pub async fn touch_local_change(&self, mount_id: u32, path: &str) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE file_index SET local_change_at=unixepoch()
+             WHERE mount_id=?1 AND (remote_path=?2 OR substr(remote_path,1,length(?2)+1)=?2||'/')",
+            params![mount_id, path],
+        )?;
+        Ok(())
+    }
+
+    /// Rename a folder: its own row and the paths of everything inside.
+    /// `cache_dirs` is the (old, new) cache folder if it moved on disk.
+    pub async fn rename_dir(
+        &self, mount_id: u32, inode: Inode, new_parent: Inode, new_name: &str,
+        old_remote: &str, new_remote: &str, cache_dirs: Option<(&Path, &Path)>,
+    ) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, local_change_at=unixepoch()
+             WHERE inode=?4",
+            params![new_parent as i64, new_name, new_remote, inode as i64],
+        )?;
+        if let Some((from, to)) = cache_dirs {
+            tx.execute(
+                "UPDATE file_index SET cache_path = ?3 || substr(cache_path, length(?2)+1)
+                 WHERE mount_id=?1 AND substr(cache_path,1,length(?2)+1)=?2||'/'",
+                params![mount_id, from.to_str(), to.to_str()],
+            )?;
+        }
+        tx.execute(
+            "UPDATE file_index SET remote_path = ?3 || substr(remote_path, length(?2)+1),
+                                   local_change_at=unixepoch()
+             WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'",
+            params![mount_id, old_remote, new_remote],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
 
     pub async fn set_evicted(&self, inode: Inode) -> Result<()> {
         let conn = self.conn.lock().await;
@@ -622,7 +873,9 @@ impl StateDb {
              FROM file_index f
              JOIN cache_lru l ON l.inode = f.inode
              WHERE f.mount_id = ?1
-               AND f.status = 'cached'
+               AND f.kind = 'file'
+               AND f.status IN ('cached','stale')
+               AND f.cache_path IS NOT NULL
                AND l.pinned = 0
              ORDER BY l.last_access ASC
              LIMIT ?2",
@@ -999,12 +1252,14 @@ impl StateDb {
                      name            = ?2,
                      remote_path     = ?3,
                      kind            = ?4,
-                     size            = ?5,
-                     mtime           = ?6,
-                     etag            = ?7,
+                     size  = CASE WHEN status IN ('dirty','uploading','conflict') THEN size  ELSE ?5 END,
+                     mtime = CASE WHEN status IN ('dirty','uploading','conflict') THEN mtime ELSE ?6 END,
+                     etag  = CASE WHEN status IN ('dirty','uploading','conflict') THEN etag  ELSE ?7 END,
                      poll_generation = ?8,
                      status          = CASE
-                         WHEN status IN ('dirty','uploading') THEN status
+                         WHEN status IN ('dirty','uploading','conflict','hydrating') THEN status
+                         WHEN status = 'cached' AND (etag IS ?7
+                              OR (size = ?5 AND mtime = ?6 AND length(etag) != length(?7))) THEN status
                          ELSE 'stale'
                      END
                  WHERE inode = ?9",
@@ -1029,14 +1284,16 @@ impl StateDb {
                parent_inode    = excluded.parent_inode,
                name            = excluded.name,
                kind            = excluded.kind,
-               size            = excluded.size,
-               mtime           = excluded.mtime,
-               etag            = excluded.etag,
+               size  = CASE WHEN status IN ('dirty','uploading','conflict') THEN size  ELSE excluded.size  END,
+               mtime = CASE WHEN status IN ('dirty','uploading','conflict') THEN mtime ELSE excluded.mtime END,
+               etag  = CASE WHEN status IN ('dirty','uploading','conflict') THEN etag  ELSE excluded.etag  END,
                poll_generation = excluded.poll_generation,
                remote_item_id  = COALESCE(file_index.remote_item_id,
-                                          excluded.remote_item_id),
-               status          = CASE
-                 WHEN status IN ('dirty','uploading') THEN status
+                                          excluded.remote_item_id), status = CASE
+                 WHEN status IN ('dirty','uploading','conflict','hydrating') THEN status
+                 WHEN status = 'cached' AND (etag IS excluded.etag
+                      OR (size = excluded.size AND mtime = excluded.mtime
+                          AND length(etag) != length(excluded.etag))) THEN status
                  ELSE 'stale'
                END",
             params![
@@ -1223,6 +1480,35 @@ pub struct MountHealth {
     pub last_upload_failure_unix:       Option<i64>,
 }
 
+/// A folder creation, delete or rename not yet carried out in the cloud.
+#[derive(Debug, Clone)]
+pub struct RemoteOp {
+    pub id:        i64,
+    pub op:        String,
+    pub path:      String,
+    pub dest:      Option<String>,
+    pub attempt:   u32,
+    /// Seconds until the next attempt is due.
+    pub wait_secs: u64,
+}
+
+impl RemoteOp {
+    /// True if `path` is, contains, or lies inside a path this op involves.
+    pub fn touches(&self, path: &str) -> bool {
+        paths_overlap(&self.path, path)
+            || self.dest.as_deref().is_some_and(|d| paths_overlap(d, path))
+    }
+
+    pub fn overlaps(&self, other: &RemoteOp) -> bool {
+        self.touches(&other.path) || other.dest.as_deref().is_some_and(|d| self.touches(d))
+    }
+}
+
+fn paths_overlap(a: &str, b: &str) -> bool {
+    let inside = |x: &str, dir: &str| x.strip_prefix(dir).is_some_and(|r| r.is_empty() || r.starts_with('/'));
+    inside(a, b) || inside(b, a)
+}
+
 #[derive(Debug)]
 pub struct SyncQueueJob {
     pub id:          i64,
@@ -1365,6 +1651,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0009", include_str!("migrations/0009_mount_health_upload.sql")),
     ("0010", include_str!("migrations/0010_file_cache_path_invariant.sql")),
     ("0011", include_str!("migrations/0011_clear_stale_upload_health.sql")),
+    ("0012", include_str!("migrations/0012_local_change_at.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -2523,7 +2810,7 @@ impl StateDb {
             params![error_msg, backoff_s as i64, inode as i64],
         )?;
         conn.execute(
-            "UPDATE file_index SET status='dirty' WHERE inode=?1",
+            "UPDATE file_index SET status='dirty' WHERE inode=?1 AND status='uploading'",
             params![inode as i64],
         )?;
         Ok(())
@@ -2545,7 +2832,8 @@ impl StateDb {
     ) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, cache_path=?4
+            "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, cache_path=?4,
+                                   local_change_at=unixepoch()
              WHERE inode=?5",
             params![
                 new_parent as i64, new_name, new_remote,
@@ -2622,7 +2910,11 @@ impl StateDb {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
             "SELECT remote_path FROM delete_tombstones
-             WHERE mount_id = ?1 AND expires_at > unixepoch()",
+             WHERE mount_id = ?1 AND expires_at > unixepoch()
+             UNION SELECT remote_path FROM sync_queue
+             WHERE mount_id = ?1 AND op IN ('delete','rmdir','rename')
+             UNION SELECT remote_dest FROM sync_queue
+             WHERE mount_id = ?1 AND op = 'rename' AND remote_dest IS NOT NULL",
         )?;
         let paths = stmt.query_map(params![mount_id], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -2648,7 +2940,7 @@ impl StateDb {
     ) -> Result<HashMap<String, RemoteSnapshot>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT remote_path, inode, etag, size, status
+            "SELECT remote_path, inode, etag, size, status, local_change_at
              FROM file_index WHERE mount_id = ?1",
         )?;
         let rows = stmt.query_map(params![mount_id], |r| {
@@ -2660,6 +2952,7 @@ impl StateDb {
                     etag:   r.get(2)?,
                     size:   r.get::<_, i64>(3)? as u64,
                     status: SyncStatus::from_db_str(&status_str).unwrap_or(SyncStatus::Remote),
+                    local_change_at: r.get(5)?,
                 },
             ))
         })?;
@@ -2709,23 +3002,37 @@ impl StateDb {
         mount_id:   u32,
         generation: u64,
     ) -> Result<Vec<(Inode, String, Option<PathBuf>)>> {
+        self.delete_stale_entries_before(mount_id, generation, i64::MAX).await
+    }
+
+    /// As above, but keep rows we changed ourselves at or after
+    /// `listing_started` (unix time): the listing can't know about those.
+    pub async fn delete_stale_entries_before(
+        &self,
+        mount_id:        u32,
+        generation:      u64,
+        listing_started: i64,
+    ) -> Result<Vec<(Inode, String, Option<PathBuf>)>> {
+        let ops = self.pending_remote_ops(mount_id, usize::MAX >> 1).await?;
         let conn = self.conn.lock().await;
         // Find stale entries
         let mut stmt = conn.prepare(
             "SELECT inode, remote_path, cache_path FROM file_index
              WHERE mount_id = ?1
                AND poll_generation < ?2
-               AND status NOT IN ('dirty', 'uploading')
-               AND inode != ?3",
+               AND status NOT IN ('dirty', 'uploading', 'conflict', 'hydrating')
+               AND inode != ?3
+               AND local_change_at < ?4",
         )?;
         let stale: Vec<(Inode, String, Option<PathBuf>)> = stmt.query_map(
-            params![mount_id, generation as i64, FUSE_ROOT_INODE as i64],
+            params![mount_id, generation as i64, FUSE_ROOT_INODE as i64, listing_started],
             |r| Ok((
                 r.get::<_, i64>(0)? as u64,
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?.map(PathBuf::from),
             )),
-        )?.collect::<rusqlite::Result<Vec<_>>>()?;
+        )?.collect::<rusqlite::Result<Vec<_>>>()?
+            .into_iter().filter(|(_, path, _)| !ops.iter().any(|o| o.touches(path))).collect();
 
         // Delete them
         for &(inode, _, _) in &stale {
@@ -2739,21 +3046,17 @@ impl StateDb {
 
     pub async fn get_poll_generation(&self, mount_id: u32) -> Result<u64> {
         let conn = self.conn.lock().await;
-        let gen: Option<String> = conn.query_row(
-            "SELECT token FROM change_tokens WHERE mount_id = ?1",
-            params![mount_id],
-            |r| r.get(0),
+        let gen: Option<i64> = conn.query_row(
+            "SELECT poll_generation FROM mounts WHERE id = ?1", params![mount_id], |r| r.get(0),
         ).optional()?;
-        Ok(gen.and_then(|s| s.parse().ok()).unwrap_or(0))
+        Ok(gen.unwrap_or(0) as u64)
     }
 
     pub async fn set_poll_generation(&self, mount_id: u32, generation: u64) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "INSERT INTO change_tokens (mount_id, token, updated_at)
-             VALUES (?1, ?2, unixepoch())
-             ON CONFLICT(mount_id) DO UPDATE SET token=excluded.token, updated_at=excluded.updated_at",
-            params![mount_id, generation.to_string()],
+            "UPDATE mounts SET poll_generation = ?2 WHERE id = ?1",
+            params![mount_id, generation as i64],
         )?;
         Ok(())
     }
@@ -3004,7 +3307,7 @@ impl StateDb {
         let row: Option<(Inode, Option<PathBuf>)> = conn.query_row(
             "SELECT inode, cache_path FROM file_index
              WHERE mount_id = ?1 AND remote_path = ?2
-               AND status NOT IN ('dirty', 'uploading')",
+               AND status NOT IN ('dirty', 'uploading', 'conflict')",
             params![mount_id, remote_path],
             |r| Ok((
                 r.get::<_, i64>(0)? as u64,
@@ -3037,7 +3340,7 @@ impl StateDb {
         let row: Option<(Inode, Option<PathBuf>)> = conn.query_row(
             "SELECT inode, cache_path FROM file_index
              WHERE mount_id = ?1 AND remote_item_id = ?2
-               AND status NOT IN ('dirty', 'uploading')",
+               AND status NOT IN ('dirty', 'uploading', 'conflict')",
             params![mount_id, item_id],
             |r| Ok((
                 r.get::<_, i64>(0)? as u64,
@@ -3080,5 +3383,112 @@ impl StateDb {
         }
         info!(mount_id, "cleared all file entries for mount");
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod transfer_state_tests {
+    use super::*;
+
+    async fn db_with(status: SyncStatus, etag: &str) -> (StateDb, u32, Inode) {
+        let db = StateDb::in_memory().unwrap();
+        db.migrate().await.unwrap();
+        let m = db.upsert_mount("t", "r:/", "/m", "/c", 1 << 30, 60).await.unwrap();
+        let mut e = NewFileEntry {
+            mount_id: m, parent: 0, name: "/".into(), remote_path: "/".into(),
+            kind: FileKind::Directory, size: 0, mtime: SystemTime::UNIX_EPOCH, etag: None,
+            status: SyncStatus::Remote, cache_path: None, cache_size: None,
+        };
+        e.parent = db.insert_root(&e).await.unwrap();
+        (e.name, e.remote_path, e.kind) = ("a".into(), "d/a".into(), FileKind::File);
+        (e.size, e.etag, e.status) = (5, Some(etag.into()), status);
+        if status != SyncStatus::Remote { (e.cache_path, e.cache_size) = (Some("/c/d/a".into()), Some(5)); }
+        let i = db.insert_file(&e).await.unwrap();
+        (db, m, i)
+    }
+    async fn get(db: &StateDb, i: Inode) -> FileEntry { db.get_by_inode(i).await.unwrap().unwrap() }
+
+    #[tokio::test]
+    async fn write_during_upload_is_not_marked_uploaded() {
+        let (db, _, i) = db_with(SyncStatus::Dirty, "e1").await;
+        assert!(!db.upload_tried(i).await.unwrap());
+        assert!(db.claim_upload(i).await.unwrap() && db.upload_tried(i).await.unwrap());
+        db.set_dirty_size(i, 9).await.unwrap();
+        assert!(!db.set_uploaded(i, 5, Some("e2"), SystemTime::now(), 5).await.unwrap());
+        let e = get(&db, i).await;
+        assert_eq!((e.status, e.size, e.etag.as_deref()), (SyncStatus::Dirty, 9, Some("e2")));
+        db.claim_upload(i).await.unwrap();
+        assert!(db.set_uploaded(i, 9, Some("e3"), SystemTime::now(), 9).await.unwrap());
+        assert_eq!(get(&db, i).await.status, SyncStatus::Cached);
+    }
+
+    #[tokio::test]
+    async fn local_write_beats_a_finishing_download() {
+        let (db, _, i) = db_with(SyncStatus::Remote, "e1").await;
+        assert!(db.claim_hydration(i).await.unwrap());
+        assert!(!db.claim_hydration(i).await.unwrap(), "only one download at a time");
+        db.set_dirty_with_cache_path(i, Path::new("/c/d/a"), 3).await.unwrap();
+        assert!(!db.finish_hydration(i, Path::new("/c/x"), 5, Some("e1")).await.unwrap());
+        db.release_hydration(i).await.unwrap();
+        assert!(!db.claim_eviction(i).await.unwrap(), "unsaved changes must not be evicted");
+        assert_eq!(get(&db, i).await.status, SyncStatus::Dirty);
+    }
+
+    #[tokio::test]
+    async fn listing_does_not_remove_what_we_changed_since() {
+        let (db, m, i) = db_with(SyncStatus::Cached, "e1").await;
+        assert!(db.delete_stale_entries_before(m, 99, 0).await.unwrap().is_empty());
+        db.push_remote_op(m, "rename", "x", Some("d")).await.unwrap();
+        assert!(db.delete_stale_entries(m, 99).await.unwrap().is_empty(), "folder rename pending");
+        let id = db.pending_remote_ops(m, 9).await.unwrap()[0].id;
+        db.complete_queue_job(id).await.unwrap();
+        assert_eq!(db.delete_stale_entries(m, 99).await.unwrap()[0].0, i);
+    }
+
+    #[tokio::test]
+    async fn folder_listing_during_a_full_listing_is_not_undone() {
+        let (db, m, i) = db_with(SyncStatus::Cached, "new").await;
+        let now = to_unix(SystemTime::now());
+        let root = get(&db, FUSE_ROOT_INODE).await;
+        let child = |p: &str, etag: &str| -> RemoteChildRow {
+            (p.into(), p.into(), FileKind::File, 5, SystemTime::UNIX_EPOCH, Some(etag.into()))
+        };
+        db.store_dir_listing(m, &root, &[child("d/a", "old"), child("b", "x")], now - 5).await.unwrap();
+        let e = get(&db, i).await;
+        assert_eq!((e.status, e.etag.as_deref()), (SyncStatus::Cached, Some("new")), "row is newer than the listing");
+        // The full listing started before and doesn't have `b`.
+        assert!(db.delete_stale_entries_before(m, 99, now - 1).await.unwrap().is_empty());
+        assert!(db.get_by_remote_path(m, "b").await.unwrap().is_some());
+
+        let moved = FileEntry { remote_path: "elsewhere".into(), ..root };
+        db.store_dir_listing(m, &moved, &[child("elsewhere/c", "x")], now).await.unwrap();
+        assert!(db.get_by_remote_path(m, "elsewhere/c").await.unwrap().is_none(), "folder was renamed");
+    }
+
+    #[tokio::test]
+    async fn generation_is_not_mistaken_for_a_change_token() {
+        let (db, m, _) = db_with(SyncStatus::Cached, "e").await;
+        db.set_poll_generation(m, 7).await.unwrap();
+        assert_eq!(db.get_poll_generation(m).await.unwrap(), 7);
+        assert_eq!(db.get_change_token(m).await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn rename_dir_moves_children_but_not_similar_names() {
+        let (db, m, i) = db_with(SyncStatus::Cached, "e1").await;
+        let dir = |n: &str| NewFileEntry {
+            mount_id: m, parent: FUSE_ROOT_INODE, name: n.into(), remote_path: n.into(),
+            kind: FileKind::Directory, size: 0, mtime: SystemTime::UNIX_EPOCH, etag: None,
+            status: SyncStatus::Remote, cache_path: None, cache_size: None,
+        };
+        let d = db.insert_file(&dir("d")).await.unwrap();
+        let other = db.insert_file(&dir("d2")).await.unwrap();
+        db.rename_dir(m, d, FUSE_ROOT_INODE, "é", "d", "é", Some((Path::new("/c/d"), Path::new("/c/é")))).await.unwrap();
+        let e = get(&db, i).await;
+        assert_eq!((e.remote_path.as_str(), e.cache_path.as_deref()), ("é/a", Some(Path::new("/c/é/a"))));
+        db.rename_dir(m, d, FUSE_ROOT_INODE, "z", "é", "z", None).await.unwrap();
+        let e = get(&db, i).await;
+        assert_eq!((e.remote_path.as_str(), e.cache_path.as_deref()), ("z/a", Some(Path::new("/c/é/a"))));
+        assert_eq!(get(&db, other).await.remote_path, "d2");
     }
 }

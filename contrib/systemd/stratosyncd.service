@@ -30,8 +30,10 @@ DeviceAllow=/dev/fuse rw
 
 # Resource limits
 LimitNOFILE=65536
-MemoryHigh=512M
-MemoryMax=1G
+# Covers the daemon, every rclone it runs, and their file cache. No
+# MemoryHigh: it slows the service down at the limit instead of failing it,
+# and systemd-oomd then kills the service for being stalled.
+MemoryMax=2G
 
 # Logging
 StandardOutput=journal

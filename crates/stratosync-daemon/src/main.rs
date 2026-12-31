@@ -1,5 +1,6 @@
 //! stratosyncd — startup, crash recovery, per-mount orchestration, signal handling.
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use anyhow::{Context, Result};
@@ -24,7 +25,7 @@ use stratosync_core::{
     state::StateDb,
     Backend,
 };
-use sync::{RemotePoller, UploadQueue};
+use sync::{OpenTable, RemoteOps, RemotePoller, UploadQueue};
 
 use state::{DaemonState, MountHandle};
 
@@ -72,6 +73,7 @@ async fn main() -> Result<()> {
     init_logging(&cfg);
     info!(version = env!("CARGO_PKG_VERSION"), "stratosyncd starting");
 
+    let stopping = Arc::new(AtomicBool::new(false));
     let mut fuse_threads = vec![];
     let mut mount_paths = vec![];
     let mut _watchers = vec![]; // must outlive fuse_threads to keep inotify alive
@@ -229,6 +231,9 @@ async fn main() -> Result<()> {
             warn!(count = pending.len(), mount = %mount_cfg.name, "re-queuing pending uploads");
         }
 
+        let open_table: Arc<OpenTable> = Arc::default();
+        let remote_ops = RemoteOps::new(mount_id, Arc::clone(&db), Arc::clone(&backend));
+
         // Upload queue
         let upload_queue = Arc::new(UploadQueue::new(
             mount_id, Arc::clone(&db), Arc::clone(&backend),
@@ -239,7 +244,9 @@ async fn main() -> Result<()> {
             cfg.daemon.sync.max_upload_concurrent,
             upload_window,
             mount_cfg.version_retention,
+            Arc::clone(&remote_ops), Arc::clone(&open_table),
         ));
+        tokio::spawn(Arc::clone(&remote_ops).run(Arc::clone(&upload_queue)));
 
         for entry in pending {
             upload_queue.enqueue(sync::UploadTrigger::Write { inode: entry.inode }).await;
@@ -251,6 +258,7 @@ async fn main() -> Result<()> {
                 mount_cfg.eviction.low_mark,
                 mount_cfg.eviction.high_mark,
             )
+            .with_open_table(Arc::clone(&open_table))
             .spawn();
 
         // Base version eviction (stale base objects for 3-way merge)
@@ -313,30 +321,46 @@ async fn main() -> Result<()> {
         let mount_path   = mount_cfg.resolved_mount_path();
         let fuse_cfg     = cfg.daemon.fuse.clone();
         let mount_name   = mount_cfg.name.clone();
-        let db_c         = Arc::clone(&db);
-        let backend_c    = Arc::clone(&backend);
         let queue_c      = Arc::clone(&upload_queue);
-        let base_store_c = Arc::clone(&base_store);
-        let sync_cfg_c   = Arc::clone(&sync_config);
-        let waiters_c    = Arc::clone(&hydration_waiters);
-        let tracker_c    = hydration_tracker.clone();
+        let hydrator     = fuse::Hydrator {
+            db: Arc::clone(&db), backend: Arc::clone(&backend), cache_dir,
+            waiters: Arc::clone(&hydration_waiters), tracker: hydration_tracker.clone(),
+            base_store: Arc::clone(&base_store), sync_config: Arc::clone(&sync_config),
+            open: open_table,
+            slots: Arc::new(tokio::sync::Semaphore::new(cfg.daemon.sync.max_hydration_concurrent.max(1))),
+            retry_pause: std::time::Duration::from_secs(2),
+        };
         let download_window_c = download_window;
         let ignore_c     = Arc::clone(&ignore);
         // Capture the tokio Handle here (main thread has runtime context).
         // The spawned std::thread has no tokio context, so Handle::current()
         // would panic if called from within it.
+        let stopping_c   = Arc::clone(&stopping);
         let rt_handle    = tokio::runtime::Handle::current();
 
         let handle = std::thread::Builder::new()
             .name(format!("fuse-{}", mount_name))
             .spawn(move || {
-                if let Err(e) = fuse::mount(
-                    &mount_name, mount_id, &mount_path,
-                    cache_dir, db_c, backend_c, queue_c,
-                    base_store_c, sync_cfg_c, fuse_cfg, rt_handle,
-                    waiters_c, tracker_c, download_window_c, ignore_c,
-                ) {
-                    error!(mount = %mount_name, "FUSE error: {e}");
+                // A mount that can't be set up is retried, not abandoned: a
+                // daemon that runs without its mounts looks healthy but isn't.
+                for attempt in 1u32.. {
+                    match fuse::mount(
+                        &mount_name, mount_id, &mount_path,
+                        hydrator.clone(), Arc::clone(&remote_ops), Arc::clone(&queue_c),
+                        fuse_cfg.clone(), rt_handle.clone(),
+                        download_window_c, Arc::clone(&ignore_c),
+                    ) {
+                        Ok(()) => return, // unmounted
+                        Err(_) if stopping_c.load(Ordering::SeqCst) => return,
+                        Err(e) => {
+                            error!(mount = %mount_name, attempt, "FUSE error, will retry: {e:#}");
+                            if attempt == 3 {
+                                sync::notification::send("stratosync: drive not available",
+                                    &format!("'{mount_name}' could not be mounted: {e:#}"));
+                            }
+                            std::thread::sleep(std::time::Duration::from_secs(u64::from(attempt.min(6)) * 5));
+                        }
+                    }
                 }
             })?;
 
@@ -373,7 +397,13 @@ async fn main() -> Result<()> {
         });
     }
 
-    tokio::signal::ctrl_c().await?;
+    // systemd stops services with SIGTERM.
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
+    tokio::select! {
+        r = tokio::signal::ctrl_c() => r?,
+        _ = term.recv() => {}
+    }
+    stopping.store(true, Ordering::SeqCst);
     info!("shutdown signal — unmounting");
 
     // Remove the IPC socket so the next startup gets a clean bind.
@@ -397,21 +427,23 @@ async fn main() -> Result<()> {
             .ok()
             .is_some_and(|s| s.success());
         if !unmounted {
-            warn!(path = %path.display(), "unmount failed — FUSE thread may hang");
+            // In use. Detach it, so it is gone once the last user is.
+            warn!(path = %path.display(), "mount is busy — detaching it");
+            let _ = std::process::Command::new("fusermount3").arg("-uz").arg(path).status();
         }
     }
     info!("waiting for FUSE threads");
+    let end = std::time::Instant::now() + std::time::Duration::from_secs(5);
     for h in fuse_threads {
-        if let Err(panic_val) = h.join() {
-            let msg = panic_val.downcast_ref::<String>()
-                .map(|s| s.as_str())
-                .or_else(|| panic_val.downcast_ref::<&str>().copied())
-                .unwrap_or("unknown panic");
-            error!("FUSE thread panicked: {msg}");
+        // A thread still serving a detached mount may never finish.
+        while !h.is_finished() && std::time::Instant::now() < end {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         }
+        if h.is_finished() && h.join().is_err() { error!("FUSE thread panicked"); }
     }
     info!("stratosyncd stopped");
-    Ok(())
+    // Not `Ok(())`: that waits for blocked threads. Everything is in the DB.
+    std::process::exit(0)
 }
 
 fn init_logging(cfg: &Config) {

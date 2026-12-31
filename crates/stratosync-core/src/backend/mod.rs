@@ -272,9 +272,18 @@ pub struct RcloneBackend {
     /// completion. A fixed deadline here is what made large uploads to
     /// Google Drive fail forever (see docs/dev-journal).
     pub stall_timeout: Duration,
+    /// Limits on simultaneous rclone processes. Each one costs 40-70 MB, so
+    /// an unbounded burst (a recursive delete, a file manager probing a
+    /// folder) could exhaust memory and get the whole daemon killed. No
+    /// call holds two permits. Transfers are limited by their callers.
+    meta_slots:  tokio::sync::Semaphore,
+    range_slots: tokio::sync::Semaphore,
     /// Optional delta provider for efficient change detection.
     delta: Option<Box<dyn delta::DeltaProvider>>,
 }
+
+const META_SLOTS: usize = 6;
+const RANGE_SLOTS: usize = 4;
 
 impl RcloneBackend {
     /// Locate the rclone binary on $PATH or via $STRATOSYNC_RCLONE.
@@ -305,6 +314,8 @@ impl RcloneBackend {
             ],
             timeout:       Duration::from_secs(120),
             stall_timeout: Duration::from_secs(120),
+            meta_slots:    tokio::sync::Semaphore::new(META_SLOTS),
+            range_slots:   tokio::sync::Semaphore::new(RANGE_SLOTS),
         }
     }
 
@@ -467,6 +478,9 @@ impl RcloneBackend {
         // Kill the process if it outlives the timeout (don't orphan it)
         cmd.kill_on_drop(true);
 
+        // Wait for a slot before starting the clock.
+        let _slot = self.meta_slots.acquire().await
+            .map_err(|e| SyncError::Fatal(e.to_string()))?;
         debug!(args = ?args, "rclone invocation");
 
         let output = match tokio::time::timeout(self.timeout, cmd.output()).await {
@@ -496,37 +510,7 @@ impl RcloneBackend {
 
         debug!(code, stderr = %msg, "rclone non-zero exit");
 
-        // Map rclone exit codes (see docs/architecture/05-backend.md)
-        match code {
-            3 | 4 => Err(SyncError::NotFound(msg)),
-            5 | 6 => Err(SyncError::Transient(msg)),
-            8     => Err(SyncError::QuotaExceeded),
-            _     => {
-                // Inspect message for common patterns
-                let lower = msg.to_lowercase();
-                if lower.contains("didn't match") || lower.contains("sourcemd5") {
-                    warn!("ETag conflict detected: {msg}");
-                    Err(SyncError::Conflict { local: None, remote: Some(msg) })
-                } else if lower.contains("invalid_grant") || (lower.contains("token")
-                       && (lower.contains("expired") || lower.contains("revoked")))
-                       || lower.contains("403") || lower.contains("permission denied")
-                {
-                    Err(SyncError::PermissionDenied(msg))
-                } else if lower.contains("timeout") || lower.contains("deadline")
-                       || lower.contains("connection refused") || lower.contains("dns")
-                {
-                    Err(SyncError::Network(msg))
-                } else if lower.contains("doesn't exist") || lower.contains("not found")
-                       || lower.contains("404")
-                {
-                    Err(SyncError::NotFound(msg))
-                } else if lower.contains("quota") || lower.contains("storage full") {
-                    Err(SyncError::QuotaExceeded)
-                } else {
-                    Err(SyncError::Fatal(msg))
-                }
-            }
-        }
+        Err(classify_failure(code, msg))
     }
 
     /// Run an rclone command and stream byte-progress through `progress`
@@ -653,37 +637,42 @@ impl RcloneBackend {
         let code = status.code().unwrap_or(-1);
         let msg  = parse_rclone_error(&stderr_str);
         debug!(code, stderr = %msg, "rclone non-zero exit (with-progress)");
-        // Same exit-code mapping as `run` — keep these in sync if `run`
-        // ever grows new cases.
-        match code {
-            3 | 4 => Err(SyncError::NotFound(msg)),
-            5 | 6 => Err(SyncError::Transient(msg)),
-            8     => Err(SyncError::QuotaExceeded),
-            _     => {
-                let lower = msg.to_lowercase();
-                if lower.contains("didn't match") || lower.contains("sourcemd5") {
-                    warn!("ETag conflict detected: {msg}");
-                    Err(SyncError::Conflict { local: None, remote: Some(msg) })
-                } else if lower.contains("invalid_grant") || (lower.contains("token")
-                       && (lower.contains("expired") || lower.contains("revoked")))
-                       || lower.contains("403") || lower.contains("permission denied")
-                {
-                    Err(SyncError::PermissionDenied(msg))
-                } else if lower.contains("timeout") || lower.contains("deadline")
-                       || lower.contains("connection refused") || lower.contains("dns")
-                {
-                    Err(SyncError::Network(msg))
-                } else if lower.contains("doesn't exist") || lower.contains("not found")
-                       || lower.contains("404")
-                {
-                    Err(SyncError::NotFound(msg))
-                } else if lower.contains("quota") || lower.contains("storage full") {
-                    Err(SyncError::QuotaExceeded)
-                } else {
-                    Err(SyncError::Fatal(msg))
-                }
+        Err(classify_failure(code, msg))
+    }
+
+    /// Metadata of a file we just uploaded. The cloud's listing can lag
+    /// behind the upload, so "not found" means "ask again", not "failed".
+    async fn stat_after_upload(&self, remote: &str) -> Result<RemoteMetadata, SyncError> {
+        for wait_ms in [500, 1000, 2000] {
+            match self.stat(remote).await {
+                Err(SyncError::NotFound(_)) => tokio::time::sleep(Duration::from_millis(wait_ms)).await,
+                other => return other,
             }
         }
+        self.stat(remote).await.map_err(|e| match e {
+            SyncError::NotFound(m) => SyncError::Transient(format!("uploaded file not listed yet: {m}")),
+            e => e,
+        })
+    }
+
+    /// True if the remote already holds exactly the local file's bytes, as
+    /// after an upload whose confirmation got lost. Hashes locally with one
+    /// algorithm the remote reports, so nothing is downloaded.
+    async fn remote_has_local_bytes(
+        &self, local: &Path, hashes: &std::collections::HashMap<String, String>,
+    ) -> Result<bool, SyncError> {
+        let Some(kind) = ["md5", "sha1", "quickxor", "sha256"].into_iter()
+            .find(|k| hashes.contains_key(*k)) else { return Ok(false) };
+        let local = local.to_str()
+            .ok_or_else(|| SyncError::Fatal("non-UTF8 local path".into()))?;
+        // Hashing gigabytes takes a while: no fixed deadline.
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let out = self.run_with_progress(
+            &["hashsum", kind, local, "--stats=1s", "--stats-one-line", "--stats-log-level=ERROR"],
+            progress,
+        ).await?;
+        let out = String::from_utf8_lossy(&out);
+        Ok(out.split_whitespace().next() == hashes.get(kind).map(String::as_str))
     }
 
     /// `if_match` precondition for uploads. The stored ETag may be any
@@ -694,7 +683,7 @@ impl RcloneBackend {
     /// Exact equality against that single value made every upload a
     /// conflict. Remotes with no content hashes (Google-native docs) keep
     /// the plain etag comparison.
-    async fn check_if_match(&self, remote: &str, expected: &str) -> Result<(), SyncError> {
+    async fn check_if_match(&self, local: &Path, remote: &str, expected: &str) -> Result<(), SyncError> {
         let rp = self.rpath(remote);
         let bytes = match self.run(&["lsjson", "--no-modtime=false", "--hash", &rp]).await {
             Ok(b) => b,
@@ -714,7 +703,7 @@ impl RcloneBackend {
         } else {
             crate::hashes::etag_matches_hashes(expected, &hashes)
         };
-        if matches {
+        if matches || self.remote_has_local_bytes(local, &hashes).await? {
             Ok(())
         } else {
             Err(SyncError::Conflict {
@@ -761,24 +750,9 @@ impl Backend for RcloneBackend {
     }
 
     async fn download(&self, remote: &str, local: &Path) -> Result<(), SyncError> {
-        // rclone copy copies into a directory, so we need the parent dir
-        let local_dir = local.parent()
-            .ok_or_else(|| SyncError::Fatal("download target has no parent dir".into()))?;
-
-        tokio::fs::create_dir_all(local_dir).await
-            .map_err(SyncError::Io)?;
-
-        let rp = self.rpath(remote);
-
-        // Use rclone copyto for exact destination path
-        self.run(&[
-            "copyto",
-            &rp,
-            local.to_str().ok_or_else(|| SyncError::Fatal("non-UTF8 path".into()))?,
-            "--no-traverse",
-        ]).await?;
-
-        Ok(())
+        // A transfer of any size: use the stall watchdog, not `run`'s deadline.
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        self.download_with_progress(remote, local, progress).await
     }
 
     async fn download_range(
@@ -793,6 +767,8 @@ impl Backend for RcloneBackend {
         // throttled remote. Nobody consumes the byte count, so the
         // progress receiver is dropped up front.
         let (progress, _) = tokio::sync::mpsc::channel(1);
+        let _slot = self.range_slots.acquire().await
+            .map_err(|e| SyncError::Fatal(e.to_string()))?;
         self.run_with_progress(
             &[
                 "cat", &rp, "--offset", &offset_str, "--count", &count_str,
@@ -827,6 +803,8 @@ impl Backend for RcloneBackend {
                 &rp,
                 local.to_str().ok_or_else(|| SyncError::Fatal("non-UTF8 path".into()))?,
                 "--no-traverse",
+                // Write front to back, so readers can use what has arrived.
+                "--multi-thread-streams", "0",
                 "--stats=1s",
                 "--stats-one-line",
                 "--stats-log-level=ERROR",
@@ -846,25 +824,8 @@ impl Backend for RcloneBackend {
         remote:   &str,
         if_match: Option<&str>,
     ) -> Result<RemoteMetadata, SyncError> {
-        let local_str = local.to_str()
-            .ok_or_else(|| SyncError::Fatal("non-UTF8 local path".into()))?;
-        let rp = self.rpath(remote);
-
-        // Phase 1: if_match check — fetch remote ETag before uploading
-        if let Some(expected) = if_match {
-            self.check_if_match(remote, expected).await?;
-        }
-
-        // Phase 2: upload
-        self.run(&[
-            "copyto",
-            local_str,
-            &rp,
-            "--checksum",
-        ]).await?;
-
-        // Phase 3: fetch resulting metadata
-        self.stat(remote).await
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        self.upload_with_progress(local, remote, if_match, progress).await
     }
 
     /// Same as `upload` but pipes byte-progress through the channel.
@@ -890,7 +851,7 @@ impl Backend for RcloneBackend {
         let rp = self.rpath(remote);
 
         if let Some(expected) = if_match {
-            self.check_if_match(remote, expected).await?;
+            self.check_if_match(local, remote, expected).await?;
         }
 
         self.run_with_progress(
@@ -910,7 +871,7 @@ impl Backend for RcloneBackend {
             progress,
         ).await?;
 
-        self.stat(remote).await
+        self.stat_after_upload(remote).await
     }
 
     async fn mkdir(&self, path: &str) -> Result<(), SyncError> {
@@ -927,10 +888,10 @@ impl Backend for RcloneBackend {
 
     async fn rmdir(&self, path: &str) -> Result<(), SyncError> {
         let rp = self.rpath(path);
-        // Use purge (remove dir + contents) rather than rmdir (empty dir only).
-        // During rm -rf, child file deletes run as background tasks and may not
-        // have completed on the remote when rmdir is called. purge handles this.
-        self.run(&["purge", &rp]).await?;
+        // Never `purge`: the folder may hold files we don't know about, such
+        // as ones another device just added or ones matching
+        // `ignore_patterns`. The caller deletes known contents first.
+        self.run(&["rmdir", &rp]).await?;
         Ok(())
     }
 
@@ -976,6 +937,58 @@ impl Backend for RcloneBackend {
             None => Err(SyncError::Fatal("delta not supported for this backend".into())),
         }
     }
+}
+
+/// Turn a failed rclone run into a `SyncError`.
+///
+/// The distinction that matters is temporary versus permanent. Google
+/// reports rate limits as HTTP 403, so those must be recognised before the
+/// permission check; dropped connections and 5xx carry rclone's catch-all
+/// exit code 1 and are only recognisable by their text.
+fn classify_failure(code: i32, msg: String) -> SyncError {
+    let lower = msg.to_lowercase();
+    let has = |patterns: &[&str]| patterns.iter().any(|p| lower.contains(p));
+
+    if has(&["ratelimitexceeded", "rate limit", "too many requests",
+             "toomanyrequests", "error 429", "sharingratelimit"]) {
+        return SyncError::Transient(msg);
+    }
+    match code {
+        3 | 4 => return SyncError::NotFound(msg),
+        8     => return SyncError::QuotaExceeded,
+        _     => {}
+    }
+    if has(&["storagequota", "storage full", "insufficient storage", "quota has been exceeded"]) {
+        return SyncError::QuotaExceeded;
+    }
+    if code == 5 || code == 6 {
+        return SyncError::Transient(msg);
+    }
+    if has(&["didn't match", "sourcemd5"]) {
+        warn!("ETag conflict detected: {msg}");
+        return SyncError::Conflict { local: None, remote: Some(msg) };
+    }
+    if has(&["timeout", "timed out", "deadline", "connection refused", "connection reset",
+             "broken pipe", "unexpected eof", ": eof", "no such host", "dns", "tls handshake",
+             "network is unreachable", "no route to host", "connection closed"]) {
+        return SyncError::Network(msg);
+    }
+    if has(&["error 500", "error 502", "error 503", "error 504", "backenderror",
+             "internal error", "internalerror", "service unavailable", "bad gateway",
+             "temporarily", "source file is being updated", "corrupted on transfer"]) {
+        return SyncError::Transient(msg);
+    }
+    if has(&["invalid_grant", "403", "permission denied"])
+        || (has(&["token"]) && has(&["expired", "revoked"])) {
+        return SyncError::PermissionDenied(msg);
+    }
+    if has(&["doesn't exist", "not found", "no such file or directory", "404"]) {
+        return SyncError::NotFound(msg);
+    }
+    if has(&["quota"]) {
+        return SyncError::QuotaExceeded;
+    }
+    SyncError::Fatal(msg)
 }
 
 // ── Locate rclone binary ──────────────────────────────────────────────────────
@@ -1298,14 +1311,21 @@ pub mod mock {
         async fn mkdir(&self, _path: &str) -> Result<(), SyncError> { Ok(()) }
         async fn rmdir(&self, _path: &str) -> Result<(), SyncError> { Ok(()) }
         async fn delete(&self, path: &str) -> Result<(), SyncError> {
-            self.inner.lock().unwrap().files.remove(path);
+            let mut inner = self.inner.lock().unwrap();
+            if inner.fail_paths.contains(path) {
+                return Err(SyncError::Transient(format!("mock fail: {path}")));
+            }
+            inner.files.remove(path);
             Ok(())
         }
         async fn rename(&self, from: &str, to: &str) -> Result<(), SyncError> {
             let mut inner = self.inner.lock().unwrap();
-            if let Some(entry) = inner.files.remove(from) {
-                inner.files.insert(to.to_owned(), entry);
+            if inner.fail_paths.contains(from) {
+                return Err(SyncError::Transient(format!("mock fail: {from}")));
             }
+            let entry = inner.files.remove(from)
+                .ok_or_else(|| SyncError::NotFound(from.to_owned()))?;
+            inner.files.insert(to.to_owned(), entry);
             Ok(())
         }
         async fn about(&self) -> Result<RemoteAbout, SyncError> {
@@ -1330,5 +1350,43 @@ pub mod mock {
         async fn get_start_token(&self) -> Result<String, SyncError> {
             Ok("mock-start-0".to_string())
         }
+    }
+}
+
+#[cfg(test)]
+mod classify_tests {
+    use super::*;
+
+    fn retryable(code: i32, msg: &str) -> bool { classify_failure(code, msg.into()).is_retryable() }
+
+    #[test]
+    fn temporary_failures_are_retryable() {
+        for msg in [
+            "googleapi: Error 403: User Rate Limit Exceeded, userRateLimitExceeded",
+            "googleapi: Error 403: Rate Limit Exceeded, rateLimitExceeded",
+            "googleapi: Error 429: Too Many Requests",
+            "googleapi: Error 500: Internal Error, internalError",
+            "googleapi: Error 503: Backend Error, backendError",
+            "read tcp 10.0.0.1:443: read: connection reset by peer",
+            "Put \"https://x\": write: broken pipe",
+            "unexpected EOF",
+            "dial tcp: lookup www.googleapis.com: no such host",
+            "can't copy - source file is being updated (size changed)",
+        ] {
+            assert!(retryable(1, msg), "should retry: {msg}");
+        }
+        assert!(retryable(5, "anything") && retryable(6, "anything"));
+    }
+
+    #[test]
+    fn permanent_failures_keep_their_type() {
+        let c = |code, m: &str| classify_failure(code, m.into());
+        assert!(matches!(c(1, "googleapi: Error 403: Insufficient Permission"), SyncError::PermissionDenied(_)));
+        assert!(matches!(c(1, "oauth2: \"invalid_grant\""), SyncError::PermissionDenied(_)));
+        assert!(matches!(c(3, "directory not found"), SyncError::NotFound(_)));
+        assert!(matches!(c(4, "object not found"), SyncError::NotFound(_)));
+        assert!(matches!(c(1, "rename a b: no such file or directory"), SyncError::NotFound(_)));
+        assert!(matches!(c(1, "Error 403: The user's Drive storage quota has been exceeded., storageQuotaExceeded"), SyncError::QuotaExceeded));
+        assert!(matches!(c(1, "something new"), SyncError::Fatal(_)));
     }
 }

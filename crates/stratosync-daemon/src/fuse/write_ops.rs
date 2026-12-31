@@ -10,10 +10,9 @@
 ///   close()   → short debounce
 ///   fsync()   → immediate upload (blocks until complete)
 ///   create()  → new cache file + new DB entry + DIRTY
-///   mkdir()   → new DB entry (dir, REMOTE) + enqueue backend::mkdir
-///   unlink()  → DB delete + enqueue backend::delete
-///   rmdir()   → DB delete + enqueue backend::delete
-///   rename()  → DB rename + enqueue backend::rename
+///   mkdir(), unlink(), rmdir(), rename()
+///             → recorded in `sync::remote_ops`, applied to the DB at once
+///               and to the cloud in order, in the background
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -30,7 +29,7 @@ use stratosync_core::{
     backend::Backend,
     GlobSet,
 };
-use crate::sync::upload_queue::{UploadQueue, UploadTrigger};
+use crate::sync::{upload_queue::{UploadQueue, UploadTrigger}, OpenTable, RemoteOps};
 
 /// Map IO errors to appropriate FUSE errno. Distinguishes disk-full from generic IO.
 fn io_errno(e: &std::io::Error) -> libc::c_int {
@@ -42,13 +41,37 @@ fn io_errno(e: &std::io::Error) -> libc::c_int {
     }
 }
 
-/// Context passed to each write operation.
-pub struct WriteCtx {
-    pub mount_id:     u32,
-    pub db:           Arc<StateDb>,
-    pub backend:      Arc<dyn Backend>,
-    pub upload_queue: Arc<UploadQueue>,
-    pub cache_dir:    PathBuf,
+/// Where to keep this file's local copy: normally the cache folder mirrors
+/// the cloud's layout. If another file's copy still sits there (its rename
+/// didn't move it), use a unique name instead of overwriting it.
+pub async fn pick_cache_path(
+    db: &StateDb, mount_id: u32, cache_dir: &Path, remote_path: &str, inode: Option<Inode>,
+) -> Result<PathBuf, libc::c_int> {
+    let path = safe_cache_path(cache_dir, remote_path)?;
+    let owner = db.cache_path_owner(mount_id, &path).await.map_err(|e| {
+        error!("cache path lookup: {e}"); libc::EIO
+    })?;
+    if owner.is_none() || owner == inode { return Ok(path); }
+    let unique = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_nanos();
+    Ok(cache_dir.join(".meta").join("alt").join(unique.to_string()))
+}
+
+async fn create_parent(path: &Path) -> Result<(), libc::c_int> {
+    match path.parent() {
+        Some(dir) => tokio::fs::create_dir_all(dir).await.map_err(|e| io_errno(&e)),
+        None      => Ok(()),
+    }
+}
+
+fn db_errno(what: &'static str) -> impl Fn(anyhow::Error) -> libc::c_int {
+    move |e| { error!("{what}: {e:#}"); libc::EIO }
+}
+
+/// Run blocking file work off the async threads.
+pub async fn blocking<T: Send + 'static>(
+    f: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> std::io::Result<T> {
+    tokio::task::spawn_blocking(f).await.map_err(std::io::Error::other)?
 }
 
 // ── write ─────────────────────────────────────────────────────────────────────
@@ -56,35 +79,91 @@ pub struct WriteCtx {
 pub async fn handle_write(
     fh:         u64,
     offset:     i64,
-    data:       &[u8],
+    data:       Vec<u8>,
     open_files: &Arc<DashMap<u64, super::OpenFile>>,
-    db:         &Arc<StateDb>,
+    hydrator:   &super::Hydrator,
     queue:      &Arc<UploadQueue>,
 ) -> Result<u32, libc::c_int> {
-    let entry = open_files.get(&fh).ok_or(libc::EBADF)?;
-
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .open(&entry.cache_path).await
-        .map_err(|e| io_errno(&e))?;
-
-    file.seek(std::io::SeekFrom::Start(offset as u64)).await
-        .map_err(|e| io_errno(&e))?;
-    file.write_all(data).await.map_err(|e| io_errno(&e))?;
-    file.flush().await.map_err(|e| io_errno(&e))?;
-
-    // Get the new file size so getattr reports it correctly.
-    let new_size = file.metadata().await.map(|m| m.len()).unwrap_or(0);
-
-    // Mark dirty and update size. The FUSE write already succeeded (data is
-    // in the cache file), so we don't fail the syscall if the DB update
-    // fails — but we must surface the error.
-    if let Err(e) = db.set_dirty_size(entry.inode, new_size).await {
-        warn!(inode = entry.inode, "set_dirty_size failed: {e}");
+    use std::os::unix::fs::FileExt;
+    let (inode, handle) = {
+        let e = open_files.get(&fh).ok_or(libc::EBADF)?;
+        (e.inode, e.file.clone())
+    };
+    let written = data.len() as u32;
+    let data = Arc::new(data);
+    let mut misses = 0;
+    let db = &hydrator.db;
+    loop {
+        let row = db.get_by_inode(inode).await.map_err(db_errno("write"))?;
+        let Some(row) = row else {
+            // Deleted while open: the data only has to live until close.
+            let file = handle.ok_or(libc::EIO)?;
+            blocking(move || file.write_all_at(&data, offset as u64)).await.map_err(|e| io_errno(&e))?;
+            return Ok(written);
+        };
+        if row.status == SyncStatus::Conflict && row.cache_path.is_none() { return Err(libc::EACCES); }
+        if !row.status.has_local_data() {
+            // Changing part of a file needs the rest of it first.
+            hydrator.ensure_local(inode).await.map_err(|e| super::errno(&e))?;
+        }
+        let _lock = hydrator.open.lock(inode).await;
+        let row = db.get_by_inode(inode).await.map_err(db_errno("write"))?;
+        let Some((true, Some(path))) = row.map(|r| (r.status.has_local_data(), r.cache_path)) else { continue };
+        let bytes = Arc::clone(&data);
+        let size = match blocking(move || {
+            let file = std::fs::OpenOptions::new().write(true).open(&path)?;
+            file.write_all_at(&bytes, offset as u64)?;
+            Ok(file.metadata()?.len())
+        }).await {
+            Ok(size) => size,
+            // A folder rename moves the files first and updates their rows
+            // right after. Look again.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound && misses < 20 => {
+                misses += 1;
+                drop(_lock);
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                continue;
+            }
+            Err(e) => { error!(inode, "write to cache: {e}"); return Err(io_errno(&e)); }
+        };
+        // Without this the change would never upload, so it must not pass silently.
+        db.set_dirty_size(inode, size).await.map_err(db_errno("recording write"))?;
+        drop(_lock);
+        queue.enqueue(UploadTrigger::Write { inode }).await;
+        return Ok(written);
     }
-    queue.enqueue(UploadTrigger::Write { inode: entry.inode }).await;
+}
 
-    Ok(data.len() as u32)
+// ── truncate ──────────────────────────────────────────────────────────────────
+
+pub async fn handle_truncate(
+    inode: Inode, new_size: u64, hydrator: &super::Hydrator, queue: &Arc<UploadQueue>,
+) -> Result<(), SyncError> {
+    let db = &hydrator.db;
+    let gone = || SyncError::NotFound(format!("inode {inode}"));
+    if new_size > 0 {
+        // Keeping part of the content means having it.
+        hydrator.ensure_local(inode).await?;
+    }
+    {
+        // Under the lock, so a download finishing right now either lands
+        // before the truncation or finds the row dirty and is dropped.
+        let _lock = hydrator.open.lock(inode).await;
+        let row = db.get_by_inode(inode).await?.ok_or_else(gone)?;
+        let path = match row.cache_path {
+            Some(p) => p,
+            None => pick_cache_path(db, row.mount_id, &hydrator.cache_dir, &row.remote_path, Some(inode)).await
+                .map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e)))?,
+        };
+        if row.status.has_local_data() && row.size == new_size { return Ok(()); }
+        create_parent(&path).await.map_err(|e| SyncError::Io(std::io::Error::from_raw_os_error(e)))?;
+        let p = path.clone();
+        blocking(move || std::fs::OpenOptions::new().write(true).create(true).truncate(false)
+            .open(p)?.set_len(new_size)).await?;
+        db.set_dirty_with_cache_path(inode, &path, new_size).await?;
+    }
+    queue.enqueue(UploadTrigger::Write { inode }).await;
+    Ok(())
 }
 
 // ── fsync ─────────────────────────────────────────────────────────────────────
@@ -103,11 +182,13 @@ pub async fn handle_fsync(
 
 pub async fn handle_release(
     fh:         u64,
+    open:       &OpenTable,
     open_files: &Arc<DashMap<u64, super::OpenFile>>,
     db:         &Arc<StateDb>,
     queue:      &Arc<UploadQueue>,
 ) {
     if let Some((_, entry)) = open_files.remove(&fh) {
+        open.closed(entry.inode, entry.writer);
         // If dirty, trigger close-debounce upload
         if let Ok(Some(fe)) = db.get_by_inode(entry.inode).await {
             if matches!(fe.status, SyncStatus::Dirty) {
@@ -125,6 +206,7 @@ pub async fn handle_create(
     mount_id:     u32,
     db:           &Arc<StateDb>,
     cache_dir:    &Path,
+    open:         &OpenTable,
     open_files:   &Arc<DashMap<u64, super::OpenFile>>,
     next_fh:      &Arc<std::sync::atomic::AtomicU64>,
     ignore:       &GlobSet,
@@ -145,13 +227,14 @@ pub async fn handle_create(
         return Err(libc::EPERM);
     }
 
-    let cache_path  = safe_cache_path(cache_dir, &remote_path)?;
+    let cache_path = pick_cache_path(db, mount_id, cache_dir, &remote_path, None).await?;
 
     // Create the empty cache file
-    if let Some(parent_dir) = cache_path.parent() {
-        tokio::fs::create_dir_all(parent_dir).await.map_err(|_| libc::EIO)?;
-    }
-    tokio::fs::File::create(&cache_path).await.map_err(|_| libc::EIO)?;
+    create_parent(&cache_path).await?;
+    let path = cache_path.clone();
+    let file = blocking(move || std::fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(true).open(path)).await
+        .map_err(|e| io_errno(&e))?;
 
     // Insert DB entry (DIRTY — will upload on close/fsync)
     let inode = db.insert_file(&NewFileEntry {
@@ -173,13 +256,8 @@ pub async fn handle_create(
 
     // Allocate file handle
     let fh = next_fh.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    open_files.insert(fh, super::OpenFile {
-        inode,
-        cache_path,
-        remote_path: remote_path.to_owned(),
-        flags: libc::O_WRONLY,
-        hydrating: false,
-    });
+    open.opened(inode, true);
+    open_files.insert(fh, super::OpenFile { inode, writer: true, file: Some(Arc::new(file)) });
 
     Ok((inode, fh))
 }
@@ -191,7 +269,7 @@ pub async fn handle_mkdir(
     name:     &str,
     mount_id: u32,
     db:       &Arc<StateDb>,
-    backend:  &Arc<dyn Backend>,
+    ops:      &RemoteOps,
     ignore:   &GlobSet,
 ) -> Result<Inode, libc::c_int> {
     validate_filename(name)?;
@@ -224,14 +302,9 @@ pub async fn handle_mkdir(
         cache_size:  None,
     }).await.map_err(|_| libc::EIO)?;
 
-    // Create remotely in background. If this fails, uploads inside the dir
-    // will implicitly create the parent on most cloud backends.
-    let backend = Arc::clone(backend);
-    tokio::spawn(async move {
-        if let Err(e) = backend.mkdir(&remote_path).await {
-            warn!(path = %remote_path, "background remote mkdir failed: {e}");
-        }
-    });
+    // Brand new, so it is known to be empty: no need to ask the cloud.
+    db.mark_dir_listed(inode).await.map_err(db_errno("mkdir"))?;
+    ops.push("mkdir", &remote_path, None).await.map_err(db_errno("mkdir"))?;
 
     Ok(inode)
 }
@@ -243,14 +316,21 @@ pub async fn handle_unlink(
     name:      &str,
     mount_id:  u32,
     db:        &Arc<StateDb>,
-    backend:   &Arc<dyn Backend>,
+    ops:       &RemoteOps,
     cache_dir: &Path,
 ) -> Result<(), libc::c_int> {
     let entry = db.get_by_parent_name(mount_id, parent, name).await
         .map_err(|_| libc::EIO)?
         .ok_or(libc::ENOENT)?;
 
-    // Remove local cache file if present.
+    if entry.kind == FileKind::Directory { return Err(libc::EISDIR); }
+
+    // Record the cloud delete before forgetting the file.
+    if maybe_in_cloud(db, &entry).await? {
+        ops.push("delete", &entry.remote_path, None).await.map_err(db_errno("unlink"))?;
+    }
+    db.delete_entry(entry.inode).await.map_err(db_errno("unlink"))?;
+
     // ENOENT is acceptable (file may not have been hydrated).
     if let Some(cp) = &entry.cache_path {
         if let Err(e) = tokio::fs::remove_file(cp).await {
@@ -259,30 +339,15 @@ pub async fn handle_unlink(
             }
         }
     }
-    // Drop the header cache too — the file is gone.
     super::header_cache::invalidate_header(cache_dir, entry.inode).await;
-
-    // Remove DB entry and insert tombstone so the poller doesn't re-add it
-    // before the background remote delete completes.
-    let remote_path = entry.remote_path.clone();
-    db.delete_entry(entry.inode).await.map_err(|_| libc::EIO)?;
-    if let Err(e) = db.insert_tombstone(mount_id, &remote_path, 300).await {
-        warn!(path = %remote_path, "insert_tombstone failed: {e}");
-    }
-
-    // Delete remotely in background. Remove tombstone on success.
-    let backend = Arc::clone(backend);
-    let db = Arc::clone(db);
-    tokio::spawn(async move {
-        match backend.delete(&remote_path).await {
-            Ok(()) | Err(SyncError::NotFound(_)) => {
-                let _ = db.remove_tombstone(mount_id, &remote_path).await;
-            }
-            Err(e) => warn!(path = %remote_path, "background remote delete failed: {e}"),
-        }
-    });
-
     Ok(())
+}
+
+/// Could the cloud have something at this entry's path? Only a new file
+/// whose upload was never even started is known not to be there.
+async fn maybe_in_cloud(db: &StateDb, entry: &FileEntry) -> Result<bool, libc::c_int> {
+    Ok(entry.status != SyncStatus::Dirty || entry.etag.is_some()
+        || db.upload_tried(entry.inode).await.map_err(db_errno("upload state"))?)
 }
 
 // ── rmdir ─────────────────────────────────────────────────────────────────────
@@ -292,7 +357,7 @@ pub async fn handle_rmdir(
     name:     &str,
     mount_id: u32,
     db:       &Arc<StateDb>,
-    backend:  &Arc<dyn Backend>,
+    ops:      &RemoteOps,
 ) -> Result<(), libc::c_int> {
     let entry = db.get_by_parent_name(mount_id, parent, name).await
         .map_err(|_| libc::EIO)?
@@ -304,25 +369,8 @@ pub async fn handle_rmdir(
     let children = db.list_children(mount_id, entry.inode).await.map_err(|_| libc::EIO)?;
     if !children.is_empty() { return Err(libc::ENOTEMPTY); }
 
-    let remote_path = entry.remote_path.clone();
-    db.delete_entry(entry.inode).await.map_err(|_| libc::EIO)?;
-    // Directory tombstone also blocks children (e.g. rm -rf dir/)
-    if let Err(e) = db.insert_tombstone(mount_id, &remote_path, 300).await {
-        warn!(path = %remote_path, "insert_tombstone failed: {e}");
-    }
-
-    // Remove remote directory in background. Remove tombstone on success.
-    let backend = Arc::clone(backend);
-    let db = Arc::clone(db);
-    tokio::spawn(async move {
-        match backend.rmdir(&remote_path).await {
-            Ok(()) | Err(SyncError::NotFound(_)) => {
-                let _ = db.remove_tombstone(mount_id, &remote_path).await;
-            }
-            Err(e) => warn!(path = %remote_path, "background remote rmdir failed: {e}"),
-        }
-    });
-
+    ops.push("rmdir", &entry.remote_path, None).await.map_err(db_errno("rmdir"))?;
+    db.delete_entry(entry.inode).await.map_err(db_errno("rmdir"))?;
     Ok(())
 }
 
@@ -335,7 +383,8 @@ pub async fn handle_rename(
     new_name:   &str,
     mount_id:   u32,
     db:         &Arc<StateDb>,
-    backend:    &Arc<dyn Backend>,
+    ops:        &RemoteOps,
+    open:       &OpenTable,
     cache_dir:  &Path,
 ) -> Result<(), libc::c_int> {
     validate_filename(new_name)?;
@@ -350,76 +399,80 @@ pub async fn handle_rename(
 
     let new_remote = join_remote(&new_parent_entry.remote_path, new_name);
 
-    // If destination exists, delete it from DB (POSIX rename semantics)
-    let dest_remote = if let Ok(Some(dest)) = db.get_by_parent_name(mount_id, new_parent, new_name).await {
-        let rp = dest.remote_path.clone();
-        if let Err(e) = db.delete_entry(dest.inode).await {
-            warn!(inode = dest.inode, "delete_entry for rename overwrite failed: {e}");
+    if new_remote == entry.remote_path { return Ok(()); }
+    let is_dir = entry.kind == FileKind::Directory;
+    if is_dir && new_remote.starts_with(&format!("{}/", entry.remote_path)) { return Err(libc::EINVAL); }
+
+    let dest = db.get_by_parent_name(mount_id, new_parent, new_name).await.map_err(db_errno("rename"))?;
+    if let Some(d) = &dest {
+        match (is_dir, d.kind == FileKind::Directory) {
+            (true, false) => return Err(libc::ENOTDIR),
+            (false, true) => return Err(libc::EISDIR),
+            (true, true) if !db.list_children(mount_id, d.inode).await.map_err(db_errno("rename"))?.is_empty()
+                => return Err(libc::ENOTEMPTY),
+            _ => {}
         }
-        // The dest's cached header (if any) referred to a file that no
-        // longer exists at this inode — drop it.
-        super::header_cache::invalidate_header(cache_dir, dest.inode).await;
-        Some(rp)
-    } else {
-        None
-    };
-
-    // Update local cache path if hydrated.
-    let new_cache_path = if let Some(old_cache) = &entry.cache_path {
-        let new_cache = old_cache.parent()
-            .map(|p| p.join(new_name))
-            .unwrap_or_else(|| PathBuf::from(new_name));
-        if let Err(e) = tokio::fs::rename(old_cache, &new_cache).await {
-            warn!(inode = entry.inode, ?old_cache, ?new_cache, "cache rename failed: {e}");
-            Some(old_cache.clone())
-        } else {
-            Some(new_cache)
-        }
-    } else {
-        None
-    };
-
-    // Update DB immediately so the file appears at its new location
-    db.rename_entry(entry.inode, new_parent, new_name, &new_remote,
-        new_cache_path.as_deref()).await
-        .map_err(|_| libc::EIO)?;
-
-    // Queue remote operations in background
-    let needs_remote_rename = matches!(
-        entry.status,
-        SyncStatus::Cached | SyncStatus::Stale | SyncStatus::Uploading | SyncStatus::Conflict
-    );
-
-    if needs_remote_rename || dest_remote.is_some() {
-        let old_remote = entry.remote_path.clone();
-        let new_remote_bg = new_remote.clone();
-        let backend = Arc::clone(backend);
-        let db = Arc::clone(db);
-
-        // Tombstone the old path so poller doesn't re-add it
-        if needs_remote_rename {
-            let _ = db.insert_tombstone(mount_id, &old_remote, 300).await;
-        }
-
-        tokio::spawn(async move {
-            // Delete destination if it existed on remote
-            if let Some(ref dest_rp) = dest_remote {
-                match backend.delete(dest_rp).await {
-                    Ok(()) | Err(SyncError::NotFound(_)) => {}
-                    Err(e) => warn!(path = %dest_rp, "background rename dest delete failed: {e}"),
-                }
-            }
-            // Rename on remote
-            if needs_remote_rename {
-                match backend.rename(&old_remote, &new_remote_bg).await {
-                    Ok(()) | Err(SyncError::NotFound(_)) => {}
-                    Err(e) => warn!(from = %old_remote, to = %new_remote_bg, "background rename failed: {e}"),
-                }
-                let _ = db.remove_tombstone(mount_id, &old_remote).await;
-            }
-        });
     }
 
+    // Keep downloads and writes out while the local copy changes place.
+    let _lock = open.lock(entry.inode).await;
+    let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("rename"))?.ok_or(libc::ENOENT)?;
+
+    // If the cloud has (or is about to have) this file, rename it there;
+    // that also replaces the destination. Otherwise the coming upload to
+    // the new name does it all. Never delete the destination separately:
+    // that delete could land after the upload and destroy the new version.
+    let in_cloud = maybe_in_cloud(db, &entry).await?;
+    if in_cloud {
+        ops.push("rename", &entry.remote_path, Some(&new_remote)).await.map_err(db_errno("rename"))?;
+    }
+
+    if let Some(d) = &dest {
+        db.delete_entry(d.inode).await.map_err(db_errno("rename"))?;
+        super::header_cache::invalidate_header(cache_dir, d.inode).await;
+        if let Some(cp) = &d.cache_path {
+            if let Err(e) = tokio::fs::remove_file(cp).await {
+                if e.kind() != std::io::ErrorKind::NotFound { warn!(path = ?cp, "removing replaced file: {e}"); }
+            }
+        }
+    }
+
+    if is_dir {
+        let old_dir = safe_cache_path(cache_dir, &entry.remote_path)?;
+        let new_dir = safe_cache_path(cache_dir, &new_remote)?;
+        create_parent(&new_dir).await?;
+        // Files being uploaded must stay where rclone is reading them.
+        // Otherwise, this fails if there is no local copy, or leftovers are in the way. The
+        // files then stay where they are, and their rows keep saying so.
+        let moved = !ops.uploading_in(&entry.remote_path) && match tokio::fs::rename(&old_dir, &new_dir).await {
+            Ok(()) => true,
+            Err(e) => { debug!(?old_dir, ?new_dir, "cache folder not moved: {e}"); false }
+        };
+        return db.rename_dir(
+            mount_id, entry.inode, new_parent, new_name, &entry.remote_path, &new_remote,
+            moved.then_some((old_dir.as_path(), new_dir.as_path())),
+        ).await.map_err(db_errno("rename folder"));
+    }
+
+    let cache_path = match &entry.cache_path {
+        // rclone is reading it: moving it would ruin the upload.
+        Some(old) if ops.is_uploading(entry.inode) => Some(old.clone()),
+        Some(old) => {
+            let new = pick_cache_path(db, mount_id, cache_dir, &new_remote, Some(entry.inode)).await?;
+            create_parent(&new).await?;
+            match tokio::fs::rename(old, &new).await {
+                Ok(()) => Some(new),
+                Err(e) => { warn!(inode = entry.inode, ?old, ?new, "cache rename failed: {e}"); Some(old.clone()) }
+            }
+        }
+        None => None,
+    };
+    db.rename_entry(entry.inode, new_parent, new_name, &new_remote, cache_path.as_deref()).await
+        .map_err(db_errno("rename"))?;
+    if !in_cloud {
+        let replaces = dest.as_ref().and_then(|d| d.etag.as_deref());
+        db.set_base_etag(mount_id, &new_remote, replaces).await.map_err(db_errno("rename"))?;
+    }
     Ok(())
 }
 
@@ -530,7 +583,7 @@ mod tests {
 
         let err = handle_create(
             FUSE_ROOT_INODE, "scratch.tmp", mid, &db, cache.path(),
-            &open_files, &next_fh, &ignore,
+            &OpenTable::default(), &open_files, &next_fh, &ignore,
         ).await.unwrap_err();
         assert_eq!(err, libc::EPERM, "ignored create must return EPERM");
 
@@ -545,7 +598,7 @@ mod tests {
 
         let (inode, _fh) = handle_create(
             FUSE_ROOT_INODE, "keep.txt", mid, &db, cache.path(),
-            &open_files, &next_fh, &ignore,
+            &OpenTable::default(), &open_files, &next_fh, &ignore,
         ).await.expect("non-ignored create should succeed");
         assert!(inode > 0);
         assert!(db.get_by_remote_path(mid, "keep.txt").await.unwrap().is_some());
@@ -563,12 +616,12 @@ mod tests {
 
         // Pre-existing layout: root/test/{a.txt, b.txt, c.txt}
         let test_inode = handle_mkdir(
-            FUSE_ROOT_INODE, "test", mid, &db, &backend, &ignore,
+            FUSE_ROOT_INODE, "test", mid, &db, &RemoteOps::new(mid, Arc::clone(&db), Arc::clone(&backend)), &ignore,
         ).await.expect("mkdir test");
         for n in ["a.txt", "b.txt", "c.txt"] {
             handle_create(
                 test_inode, n, mid, &db, cache.path(),
-                &open_files, &next_fh, &ignore,
+                &OpenTable::default(), &open_files, &next_fh, &ignore,
             ).await.expect("create file");
         }
 
@@ -579,13 +632,14 @@ mod tests {
 
         // mkdir test/SUBSUB
         let subsub_inode = handle_mkdir(
-            test_inode, "SUBSUB", mid, &db, &backend, &ignore,
+            test_inode, "SUBSUB", mid, &db, &RemoteOps::new(mid, Arc::clone(&db), Arc::clone(&backend)), &ignore,
         ).await.expect("mkdir SUBSUB");
 
         // Move every child of test/ into test/SUBSUB/.
         for n in ["a.txt", "b.txt", "c.txt"] {
             handle_rename(
-                test_inode, n, subsub_inode, n, mid, &db, &backend, cache.path(),
+                test_inode, n, subsub_inode, n, mid, &db, &RemoteOps::new(mid, Arc::clone(&db), Arc::clone(&backend)),
+                &OpenTable::default(), cache.path(),
             ).await.expect("rename into SUBSUB");
         }
 
@@ -621,7 +675,7 @@ mod tests {
             setup(&["node_modules"]).await;
 
         let err = handle_mkdir(
-            FUSE_ROOT_INODE, "node_modules", mid, &db, &backend, &ignore,
+            FUSE_ROOT_INODE, "node_modules", mid, &db, &RemoteOps::new(mid, Arc::clone(&db), Arc::clone(&backend)), &ignore,
         ).await.unwrap_err();
         assert_eq!(err, libc::EPERM);
         assert!(db.get_by_remote_path(mid, "node_modules").await.unwrap().is_none());

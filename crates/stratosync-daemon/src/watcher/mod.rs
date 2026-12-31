@@ -170,10 +170,11 @@ mod tests {
         }).await.unwrap();
         let backend: Arc<dyn Backend> = Arc::new(MockBackend::default());
         let queue = Arc::new(UploadQueue::new(
-            mount_id, Arc::clone(&db), backend,
+            mount_id, Arc::clone(&db), Arc::clone(&backend),
             Arc::new(BaseStore::new(dir.path().join(".bases")).unwrap()),
             Arc::new(SyncConfig::default()),
             Duration::from_secs(600), Duration::from_secs(600), 1, None, 0,
+            crate::sync::RemoteOps::new(mount_id, Arc::clone(&db), Arc::clone(&backend)), Arc::default(),
         ));
         (db, queue, mount_id, inode, dir)
     }

@@ -10,6 +10,7 @@ use anyhow::Result;
 use tokio::time::{interval, Duration};
 use tracing::{debug, error, info, warn};
 
+use crate::sync::OpenTable;
 use stratosync_core::{base_store::BaseStore, state::StateDb, types::SyncStatus};
 
 pub struct CacheManager {
@@ -18,6 +19,7 @@ pub struct CacheManager {
     quota:      u64,
     low_mark:   f64,   // evict down to this fraction of quota
     high_mark:  f64,   // start evicting at this fraction
+    open:       Arc<OpenTable>,
 }
 
 impl CacheManager {
@@ -28,12 +30,19 @@ impl CacheManager {
             quota,
             low_mark:  0.80,
             high_mark: 0.90,
+            open:      Arc::default(),
         }
     }
 
     pub fn with_marks(mut self, low: f64, high: f64) -> Self {
         self.low_mark  = low;
         self.high_mark = high;
+        self
+    }
+
+    /// Files open in the mount, which eviction must leave alone.
+    pub fn with_open_table(mut self, open: Arc<OpenTable>) -> Self {
+        self.open = open;
         self
     }
 
@@ -131,48 +140,31 @@ impl CacheManager {
             for c in &candidates {
                 if freed + pass_freed >= to_free { break; }
 
-                // Double-check status before evicting — a write may have
-                // landed since the query made the candidate visible.
-                let current = self.db.get_by_inode(c.inode).await?;
-                let status  = current.as_ref().map(|e| e.status);
-
-                match status {
-                    Some(SyncStatus::Cached) => {
-                        match tokio::fs::remove_file(&c.cache_path).await {
-                            Ok(()) => {
-                                self.db.set_evicted(c.inode).await?;
-                                pass_freed += c.cache_size;
-                                debug!(inode = c.inode, bytes = c.cache_size, "evicted");
-                            }
-                            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                                // The cache file is already gone — manual `rm`,
-                                // a previous crash mid-eviction, or some other
-                                // out-of-band cleanup. The DB row is stale; treat
-                                // this as a successful eviction (the disk space is
-                                // already freed) and reconcile the DB so this row
-                                // stops counting toward total_cache_bytes. Without
-                                // this branch, eviction enters an infinite skip
-                                // loop on phantom rows: every pass returns the
-                                // same candidates, every candidate ENOENTs,
-                                // pass_freed stays zero, the loop bails out and
-                                // the cache never converges.
-                                self.db.set_evicted(c.inode).await?;
-                                pass_freed += c.cache_size;
-                                debug!(inode = c.inode, bytes = c.cache_size,
-                                       "evicted (cache file already missing on disk)");
-                            }
-                            Err(e) => {
-                                warn!(inode = c.inode, path = ?c.cache_path,
-                                      "evict remove error: {e}");
-                                pass_skipped += 1;
-                            }
-                        }
-                    }
-                    _ => {
-                        debug!(inode = c.inode, "skip eviction, status changed");
+                // The lock keeps the file from being opened or changed
+                // between these checks and the removal.
+                let _lock = self.open.lock(c.inode).await;
+                if self.open.is_open(c.inode) {
+                    pass_skipped += 1;
+                    continue;
+                }
+                // Row first, then file: a crash in between leaves an orphan
+                // file (removed at startup), not a row without its file.
+                let path = self.db.get_by_inode(c.inode).await?.and_then(|e| e.cache_path);
+                if !self.db.claim_eviction(c.inode).await? {
+                    debug!(inode = c.inode, "skip eviction, status changed");
+                    pass_skipped += 1;
+                    continue;
+                }
+                if let Err(e) = tokio::fs::remove_file(path.as_ref().unwrap_or(&c.cache_path)).await {
+                    // Already gone is fine: the space is free either way.
+                    if e.kind() != std::io::ErrorKind::NotFound {
+                        warn!(inode = c.inode, path = ?c.cache_path, "evict remove error: {e}");
                         pass_skipped += 1;
+                        continue;
                     }
                 }
+                pass_freed += c.cache_size;
+                debug!(inode = c.inode, bytes = c.cache_size, "evicted");
             }
 
             freed         += pass_freed;

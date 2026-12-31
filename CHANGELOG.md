@@ -4,6 +4,53 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.23] - 2026-12-31
+
+Transfers of many or large files are now reliable. A new end-to-end test
+suite (`tests/transfer-lab`) reproduces the failures below.
+
+### Fixed
+- **The whole service could be killed during large jobs.** Every delete,
+  range read and listing started its own rclone with no upper limit; a real
+  case reached 107 processes, hit the service's memory limit and was killed.
+  The number of simultaneous processes is now capped.
+- **Drives stayed gone after a crash** ("File exists"). The daemon now
+  detaches a mount left behind by a killed process and keeps retrying a
+  mount that fails.
+- **Uploads gave up after temporary errors.** Rate limits, dropped
+  connections and server errors were treated as permanent and the file
+  waited for a restart. Every failed upload is now retried, at growing
+  intervals up to 10 minutes.
+- **Renames, moves and deletes could lose files.** They raced uploads of the
+  same files. They are now recorded, retried, and run in order.
+- **Renaming a folder** left its files pointing at the old location.
+- **Replacing a file by renaming over it**, as many programs save, could
+  delete the new version from the cloud.
+- **Large transfers failed after 120 seconds** in some paths. Transfers are
+  now only stopped when no data moves.
+- **Files were uploaded while still being written**, and the same file could
+  be uploaded twice at once, causing false conflicts.
+- **Editing a file that wasn't downloaded** failed or lost its other content.
+- **A change made in the cloud during a local edit** was silently
+  overwritten. It is now detected as a conflict.
+- **Files could vanish** when a folder was opened during a cloud poll.
+- **The cache removed files that were open**, breaking reads.
+- **Resolving one conflict blocked all other files.**
+- **Removing a folder** deleted cloud contents this computer didn't know
+  about. It now fails if the cloud folder isn't empty.
+- `systemctl stop` skipped the shutdown steps.
+
+### Changed
+- Reading a large file while it downloads uses the part that has arrived,
+  instead of starting hundreds of small downloads.
+- `max_hydration_concurrent` now takes effect.
+- systemd unit: `MemoryMax=2G` and no `MemoryHigh`.
+- Copies left out of date by a cloud change now count as evictable.
+
+### Documentation
+- Design for resolving conflicts immediately or later
+  (`docs/architecture/06-conflict-resolution.md`).
+
 ### Fixed
 - **Debian packages of pre-releases sorted after the final release.**
   The `.deb` version is now `0.13.0~beta.N`, not `0.13.0-beta.N`, so

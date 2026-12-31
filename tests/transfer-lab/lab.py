@@ -380,6 +380,21 @@ def download_retries_rate_limit(lab):
 
 
 @scenario
+def open_folder_during_poll(lab):
+    """Opening a folder while the first poll runs must not lose its files."""
+    n = 400
+    for i in range(n): lab.seed(f"many/f{i}", b"x")
+    for k in range(10):
+        lab.start(); names = os.listdir(lab.mnt / "many"); end = time.time() + 0.8
+        check(len(names) == n, f"round {k}: folder shows {len(names)} of {n} files")
+        while time.time() < end:
+            gone = [f for f in names if not (lab.mnt / "many" / f).exists()]
+            check(not gone, f"round {k}: {len(gone)} of {n} files vanished")
+        lab.cleanup(); shutil.rmtree(lab.dir / "data"); shutil.rmtree(lab.dir / "cache")
+        lab.sampler.join(1); lab.stop_sampler.clear()
+
+
+@scenario
 def evict_during_read(lab):
     """A full cache must not remove a file that is being read."""
     files = {f"e{i}.bin": blob(i, 25 * MB) for i in range(4)}

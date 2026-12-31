@@ -26,6 +26,7 @@ use stratosync_core::{
     state::{StateDb, SyncQueueJob, VersionSource},
     types::{Inode, SyncError, SyncStatus},
 };
+use super::{remote_ops::backoff_secs, OpenTable, RemoteOps};
 
 // ── Public API ────────────────────────────────────────────────────────────────
 
@@ -57,6 +58,8 @@ impl UploadQueue {
         max_concurrent:  usize,
         upload_window:   Option<TransferWindow>,
         version_retention: u32,
+        ops:             Arc<RemoteOps>,
+        open:            Arc<OpenTable>,
     ) -> Self {
         let (tx, rx) = mpsc::channel(512);
         let tx_inner = tx.clone();
@@ -66,7 +69,7 @@ impl UploadQueue {
                 tx_inner, rx, mount_id, db, backend,
                 base_store, sync_config,
                 debounce, close_debounce, max_concurrent,
-                upload_window, version_retention,
+                upload_window, version_retention, ops, open,
             ).await;
             // If we get here, the loop exited (channel closed or unexpected return).
             // Reset any stuck Uploading inodes so they're retried on restart.
@@ -109,6 +112,23 @@ struct PendingUpload {
     /// set until the upload runs (a subsequent Write does not
     /// downgrade an fsync'd entry).
     immediate: bool,
+    /// When the file last changed; see `OPEN_FILE_QUIET`.
+    last_write: tokio::time::Instant,
+}
+
+/// Don't upload a file a program still has open for writing until it has
+/// been quiet this long: half a copy is not worth uploading, but a file that
+/// is never closed (a log) must still get there eventually.
+const OPEN_FILE_QUIET: Duration = Duration::from_secs(120);
+
+/// How an upload attempt that didn't fail ended.
+#[derive(Debug, PartialEq)]
+enum Uploaded {
+    Done,
+    /// The file changed meanwhile, so it needs another upload.
+    ChangedMeanwhile,
+    /// Earlier work on the same path has to finish first.
+    Blocked,
 }
 
 /// Compute the soonest tokio::time::Instant the upload may fire for a
@@ -151,11 +171,15 @@ async fn upload_loop(
     max_concurrent: usize,
     upload_window:  Option<TransferWindow>,
     version_retention: u32,
+    ops:            Arc<RemoteOps>,
+    open:           Arc<OpenTable>,
 ) {
     // Debounce tracking: inode → when the upload should fire.
     // New triggers push the deadline forward (Write) or shorten it (Close/Fsync).
     let mut pending: HashMap<Inode, PendingUpload> = HashMap::new();
-    let mut in_flight: JoinSet<(Inode, Result<(), SyncError>)> = JoinSet::new();
+    let mut in_flight: JoinSet<(Inode, Result<Uploaded, SyncError>)> = JoinSet::new();
+    // To tell whose task it was if one panics.
+    let mut task_inodes: HashMap<tokio::task::Id, Inode> = HashMap::new();
     // Parallel to `in_flight`: tracks when the *current attempt* started
     // (resets each retry) and supports the dashboard's "elapsed" column.
     let mut in_flight_started: HashMap<Inode, Instant> = HashMap::new();
@@ -186,8 +210,11 @@ async fn upload_loop(
         // bandwidth window — non-immediate jobs whose natural `due_at` lands
         // outside the window get pushed to when the window opens, so the
         // sleep_until below doesn't busy-spin re-checking past deadlines.
-        let next_deadline = pending.values()
-            .map(|p| effective_due_at(p, upload_window, now_tokio, secs_until_open))
+        // A file being uploaded right now waits for that to finish; two
+        // uploads of one file at once would race each other.
+        let next_deadline = pending.iter()
+            .filter(|(inode, _)| !in_flight_started.contains_key(*inode))
+            .map(|(_, p)| effective_due_at(p, upload_window, now_tokio, secs_until_open))
             .min();
         let at_capacity = in_flight.len() >= max_concurrent;
 
@@ -235,11 +262,13 @@ async fn upload_loop(
                         if is_fsync {
                             entry.immediate = true;
                         }
+                        if window == debounce { entry.last_write = tokio::time::Instant::now(); }
                     }
                     None => {
                         pending.insert(inode, PendingUpload {
                             due_at:    new_due,
                             immediate: is_fsync,
+                            last_write: tokio::time::Instant::now(),
                         });
                     }
                 }
@@ -264,7 +293,14 @@ async fn upload_loop(
                 // landed exactly at the boundary) or, conversely, ticked past
                 // a non-wrapping window's end while we slept.
                 let window_open_now = secs_until_window_opens(upload_window) == 0;
+                for (inode, p) in pending.iter_mut() {
+                    let quiet_at = p.last_write + OPEN_FILE_QUIET;
+                    if !p.immediate && p.due_at <= now && quiet_at > now && open.has_writer(*inode) {
+                        p.due_at = quiet_at; // closing the file brings this forward
+                    }
+                }
                 let ready: Vec<Inode> = pending.iter()
+                    .filter(|(inode, _)| !in_flight_started.contains_key(*inode))
                     .filter(|(_, p)| {
                         // Job is ready if its debounce has expired AND
                         // (it's an fsync OR the bandwidth window is open).
@@ -299,13 +335,15 @@ async fn upload_loop(
                         }
                     });
 
-                    in_flight.spawn(async move {
+                    let (ops_c, open_c) = (Arc::clone(&ops), Arc::clone(&open));
+                    let task = in_flight.spawn(async move {
                         let result = run_upload(
                             inode, mount_id, &db_c, &be_c, &bs_c, &sc_c,
-                            version_retention, prog_tx,
+                            version_retention, prog_tx, &ops_c, &open_c,
                         ).await;
                         (inode, result)
                     });
+                    task_inodes.insert(task.id(), inode);
                     let now = Instant::now();
                     in_flight_started.insert(inode, now);
                     // first_started is preserved across retries: only
@@ -316,7 +354,11 @@ async fn upload_loop(
             }
 
             // Completed upload
-            Some(result) = in_flight.join_next() => {
+            Some(result) = in_flight.join_next_with_id() => {
+                let result = match result {
+                    Ok((id, r)) => { task_inodes.remove(&id); Ok(r) }
+                    Err(e) => Err(e),
+                };
                 // Helper: the inode has truly left the queue (success,
                 // conflict, or fatal — anything that doesn't reschedule
                 // a retry). Drops the current-attempt timer, the
@@ -336,90 +378,71 @@ async fn upload_loop(
                 };
 
                 match result {
-                    Ok((inode, Ok(()))) => {
+                    Ok((inode, Ok(Uploaded::Blocked))) => {
+                        in_flight_started.remove(&inode);
+                        in_flight_progress.remove(&inode);
+                        // Waiting its turn isn't an attempt.
+                        if let Some(n) = attempts.get_mut(&inode) { *n = n.saturating_sub(1); }
+                        retry_after(&mut pending, inode, Duration::from_millis(500));
+                    }
+                    Ok((inode, Ok(outcome))) => {
                         clear_all(inode, &mut in_flight_started,
                                   &mut in_flight_first_started,
                                   &mut attempts, &in_flight_progress);
+                        if outcome == Uploaded::ChangedMeanwhile {
+                            retry_after(&mut pending, inode, close_debounce);
+                        }
                         // Best-effort health recovery, mirrors the hydration
                         // path: a failed health write is far less important
                         // than the fact that the upload itself succeeded.
                         if let Err(e) = db.record_upload_success(mount_id).await {
                             debug!(mount_id, "record_upload_success: {e}");
                         }
-                        debug!(inode, "upload complete");
-                    }
-                    Ok((inode, Err(SyncError::Conflict { local, remote }))) => {
-                        clear_all(inode, &mut in_flight_started,
-                                  &mut in_flight_first_started,
-                                  &mut attempts, &in_flight_progress);
-                        warn!(inode, ?local, ?remote, "upload conflict — invoking resolver");
-                        // Conflicts count as a real upload failure for
-                        // the health gauge — the file did not reach the
-                        // remote, even though the resolver will sort it
-                        // out asynchronously.
-                        if let Err(e) = db
-                            .record_upload_failure(mount_id, &format!("conflict: {local:?} vs {remote:?}"))
-                            .await
-                        {
-                            debug!(mount_id, "record_upload_failure(conflict): {e}");
-                        }
-                        if let Ok(Some(entry)) = db.get_by_inode(inode).await {
-                            let has_git = super::conflict::git_available();
-                            if let Err(e) = super::conflict::resolve(
-                                &entry, &db, &backend,
-                                &base_store, &sync_config, has_git,
-                            ).await {
-                                warn!(inode, "conflict resolution failed: {e}");
-                            }
-                        }
-                    }
-                    Ok((inode, Err(e))) if e.is_retryable() => {
-                        // Retryable: drop the *current attempt* timer
-                        // and progress, but preserve `first_started`
-                        // and `attempts` so the dashboard can show
-                        // "attempt 3, started 4m ago, retrying".
-                        in_flight_started.remove(&inode);
-                        in_flight_progress.remove(&inode);
-                        let n = attempts.get(&inode).copied().unwrap_or(1);
-                        warn!(inode, attempt = n,
-                              "upload transient error: {e} — will retry");
-                        if let Err(db_err) = db.fail_queue_job_by_inode(inode, &e.to_string(), 30).await {
-                            warn!(inode, "failed to record retry backoff: {db_err}");
-                        }
-                        if let Err(db_err) = db.record_upload_failure(mount_id, &e.to_string()).await {
-                            debug!(mount_id, "record_upload_failure(retryable): {db_err}");
-                        }
-                        // Re-add to pending with debounce delay for retry.
-                        // Retries are not "immediate" — they respect the
-                        // bandwidth window like a normal write.
-                        pending.insert(inode, PendingUpload {
-                            due_at:    tokio::time::Instant::now() + debounce,
-                            immediate: false,
-                        });
+                        debug!(inode, ?outcome, "upload complete");
                     }
                     Ok((inode, Err(e))) => {
-                        clear_all(inode, &mut in_flight_started,
-                                  &mut in_flight_first_started,
-                                  &mut attempts, &in_flight_progress);
-                        warn!(inode, "upload fatal: {e}");
+                        in_flight_started.remove(&inode);
+                        in_flight_progress.remove(&inode);
+                        let entry = match db.get_by_inode(inode).await {
+                            Ok(None) => {
+                                debug!(inode, "file deleted during upload");
+                                clear_all(inode, &mut in_flight_started,
+                                          &mut in_flight_first_started,
+                                          &mut attempts, &in_flight_progress);
+                                continue;
+                            }
+                            Ok(entry) => entry,
+                            Err(db_err) => { warn!(inode, "after failed upload: {db_err}"); None }
+                        };
+                        // Every failure is retried, only less and less often.
+                        // Giving up would leave the file unsynced without
+                        // anyone noticing, and even "permanent" errors get
+                        // fixed: a full drive, an expired login.
+                        let n = attempts.get(&inode).copied().unwrap_or(1);
+                        let wait = backoff_secs(n);
+                        warn!(inode, attempt = n, retry_in_secs = wait, "upload failed: {e}");
+                        if let Err(db_err) = db.fail_queue_job_by_inode(inode, &e.to_string(), wait).await {
+                            warn!(inode, "failed to record retry: {db_err}");
+                        }
                         if let Err(db_err) = db.record_upload_failure(mount_id, &e.to_string()).await {
-                            debug!(mount_id, "record_upload_failure(fatal): {db_err}");
+                            debug!(mount_id, "record_upload_failure: {db_err}");
                         }
-                        if let Err(db_err) = db.set_status(inode, SyncStatus::Dirty).await {
-                            warn!(inode, "failed to reset status to Dirty: {db_err}");
+                        // Tell the user once: right away if it needs them,
+                        // otherwise when it has been failing for a while.
+                        if n == if e.is_retryable() { 5 } else { 1 } {
+                            let name = entry.map(|e| e.name).unwrap_or_default();
+                            let body = format!("'{name}' is not uploaded yet: {e}\nStratosync keeps trying.");
+                            tokio::task::spawn_blocking(move || super::notification::send("stratosync: upload failing", &body));
                         }
-                        if let Ok(Some(entry)) = db.get_by_inode(inode).await {
-                            super::notification::send(
-                                "stratosync: upload failed",
-                                &format!("Failed to upload '{}': {e}", entry.name),
-                            );
-                        }
+                        retry_after(&mut pending, inode, Duration::from_secs(wait));
                     }
                     Err(join_err) => {
-                        // JoinError doesn't carry the inode; we can't remove
-                        // the metadata entry. It will be cleaned up the next
-                        // time this inode gets picked up. This is rare.
-                        warn!("upload task panicked: {join_err}");
+                        error!("upload task panicked: {join_err}");
+                        if let Some(inode) = task_inodes.remove(&join_err.id()) {
+                            in_flight_started.remove(&inode);
+                            in_flight_progress.remove(&inode);
+                            retry_after(&mut pending, inode, Duration::from_secs(60));
+                        }
                     }
                 }
             }
@@ -427,6 +450,12 @@ async fn upload_loop(
             else => break,
         }
     }
+}
+
+/// Queue another attempt, unless a newer change already queued one.
+fn retry_after(pending: &mut HashMap<Inode, PendingUpload>, inode: Inode, wait: Duration) {
+    let now = tokio::time::Instant::now();
+    pending.entry(inode).or_insert(PendingUpload { due_at: now + wait, immediate: false, last_write: now });
 }
 
 /// Build a QueueStatus snapshot for the dashboard IPC. Looks up each
@@ -500,17 +529,28 @@ async fn run_upload(
     sync_config: &Arc<SyncConfig>,
     version_retention: u32,
     progress:    mpsc::Sender<u64>,
-) -> Result<(), SyncError> {
+    ops:         &Arc<RemoteOps>,
+    open:        &OpenTable,
+) -> Result<Uploaded, SyncError> {
     // Load the job spec from DB
     let entry = db.get_by_inode(inode).await
         .map_err(|e| SyncError::Fatal(e.to_string()))?
         .ok_or_else(|| SyncError::NotFound(format!("inode {inode}")))?;
 
+    // Reserve the path, then look again: a rename may have come in between.
+    let Some(_reserved) = ops.begin_upload(inode, &entry.remote_path).await? else {
+        return Ok(Uploaded::Blocked);
+    };
+    let entry = match db.get_by_inode(inode).await? {
+        Some(e) if e.remote_path == entry.remote_path => e,
+        _ => return Ok(Uploaded::Blocked),
+    };
+
     // Skip conflict files — they are stored under .stratosync-conflicts/
     // and must not be re-uploaded through the normal upload path.
     if entry.status == SyncStatus::Conflict {
         debug!(inode, "skipping upload of conflict file");
-        return Ok(());
+        return Ok(Uploaded::Done);
     }
 
     // Defense in depth: directories don't have a cache_path so they
@@ -524,7 +564,7 @@ async fn run_upload(
         if let Err(e) = db.set_status(inode, SyncStatus::Cached).await {
             warn!(inode, "failed to clear non-file dirty status: {e}");
         }
-        return Ok(());
+        return Ok(Uploaded::Done);
     }
 
     // Defensive: if the row is dirty/uploading but cache_path is NULL,
@@ -535,7 +575,7 @@ async fn run_upload(
     // path ever regresses into this shape, self-heal here instead of
     // looping forever on the fatal handler (which used to set the row
     // back to `dirty` and fire a desktop notification on every cycle).
-    let cache_path = match entry.cache_path {
+    let cache_path = match entry.cache_path.clone() {
         Some(cp) => cp,
         None => {
             warn!(inode, path = %entry.remote_path,
@@ -543,7 +583,7 @@ async fn run_upload(
             if let Err(e) = db.set_status(inode, SyncStatus::Remote).await {
                 warn!(inode, "failed to reset to remote after no-cache-path skip: {e}");
             }
-            return Ok(());
+            return Ok(Uploaded::Done);
         }
     };
 
@@ -562,7 +602,7 @@ async fn run_upload(
             warn!(inode, path = %entry.remote_path, cache_path = %cache_path.display(),
                 "skipping upload: cache file missing — reverted to remote; \
                  next open() re-hydrates from the cloud");
-            return Ok(());
+            return Ok(Uploaded::Done);
         }
         return Err(SyncError::Transient(format!(
             "cache file missing and row changed underneath: {}", cache_path.display())));
@@ -575,29 +615,50 @@ async fn run_upload(
         return Err(SyncError::Fatal(format!("cache file is a symlink: {}", cache_path.display())));
     }
 
-    // Mark as UPLOADING before we start
-    db.set_status(inode, SyncStatus::Uploading).await
-        .map_err(|e| SyncError::Fatal(e.to_string()))?;
+    // Mark as UPLOADING before we start. A write from here on turns the row
+    // dirty again, which is how we notice it afterwards.
+    if !db.claim_upload(inode).await? {
+        debug!(inode, status = ?entry.status, "nothing to upload");
+        return Ok(Uploaded::Done);
+    }
 
     info!(inode, path = %entry.remote_path, "uploading");
-
-    let meta = backend.upload_with_progress(
+    let size = tokio::fs::metadata(&cache_path).await.map_err(SyncError::Io)?.len();
+    let result = backend.upload_with_progress(
         &cache_path,
         &entry.remote_path,
         entry.etag.as_deref(),
         progress,
-    ).await?;
+    ).await;
 
-    // Success — update etag and mark CACHED. Use `set_uploaded` (not
-    // `set_cached`) so a rename that landed mid-upload keeps its new
-    // cache_path. See the rename-during-upload regression test.
-    db.set_uploaded(
-        inode,
-        meta.size,
-        meta.etag.as_deref(),
-        meta.mtime,
-        meta.size,
-    ).await.map_err(|e| SyncError::Fatal(e.to_string()))?;
+    let meta = match result {
+        Ok(meta) => meta,
+        Err(SyncError::Conflict { local, remote }) => {
+            // Here, not in the queue loop: this can move gigabytes, and the
+            // loop has to keep serving every other file.
+            warn!(inode, ?local, ?remote, "upload conflict — invoking resolver");
+            let has_git = super::conflict::git_available();
+            super::conflict::resolve(
+                &entry, db, backend, base_store, sync_config, has_git, open,
+            ).await.map_err(|e| SyncError::Transient(format!("conflict resolution: {e:#}")))?;
+            return changed_meanwhile(db, inode).await;
+        }
+        Err(e) => return Err(e),
+    };
+    if meta.size != size && changed_meanwhile(db, inode).await? == Uploaded::Done {
+        return Err(SyncError::Transient(format!(
+            "cloud has {} bytes after uploading {size}", meta.size)));
+    }
+
+    if db.get_by_inode(inode).await?.is_none() {
+        // Replaced while uploading: this is the version the new file replaces.
+        db.set_base_etag(mount_id, &entry.remote_path, meta.etag.as_deref()).await?;
+        return Ok(Uploaded::Done);
+    }
+    if !db.set_uploaded(inode, meta.size, meta.etag.as_deref(), meta.mtime, meta.size).await? {
+        info!(inode, path = %entry.remote_path, "changed during upload; uploading again");
+        return Ok(Uploaded::ChangedMeanwhile);
+    }
 
     // Versioning: record the just-uploaded content as a historical
     // snapshot. Best-effort — failure here doesn't roll back the upload.
@@ -633,7 +694,14 @@ async fn run_upload(
     }
 
     info!(inode, path = %entry.remote_path, "upload ok");
-    Ok(())
+    Ok(Uploaded::Done)
+}
+
+async fn changed_meanwhile(db: &StateDb, inode: Inode) -> Result<Uploaded, SyncError> {
+    Ok(match db.get_by_inode(inode).await? {
+        Some(e) if e.status == SyncStatus::Dirty => Uploaded::ChangedMeanwhile,
+        _ => Uploaded::Done,
+    })
 }
 
 #[cfg(test)]
@@ -655,6 +723,7 @@ mod tests {
         PendingUpload {
             due_at: tokio::time::Instant::now() + due_in,
             immediate,
+            last_write: tokio::time::Instant::now(),
         }
     }
 
@@ -814,7 +883,7 @@ mod tests {
     // ── run_upload: dirty row whose cache file vanished ───────────────
 
     async fn run_upload_for_test(db: &Arc<StateDb>, mount_id: u32, inode: Inode)
-        -> Result<(), SyncError>
+        -> Result<Uploaded, SyncError>
     {
         let dir = std::env::temp_dir()
             .join(format!("stratosync-uq-test-{}-{inode}", std::process::id()));
@@ -825,6 +894,7 @@ mod tests {
         let r = run_upload(
             inode, mount_id, db, &backend, &base_store,
             &Arc::new(SyncConfig::default()), 0, tx,
+            &RemoteOps::new(mount_id, Arc::clone(db), Arc::clone(&backend)), &OpenTable::default(),
         ).await;
         let _ = std::fs::remove_dir_all(&dir);
         r
