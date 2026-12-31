@@ -35,6 +35,10 @@ Many fixes for transfers of many or large files. A new end-to-end test suite
   overwritten. It is now detected as a conflict.
 - **Deleting a folder elsewhere stopped cloud polling** for the whole mount if
   the folder had contents here ("FOREIGN KEY constraint failed").
+- **WebDAV: removing a folder could delete its contents** if the server's
+  answer wasn't fully understood. It is now only removed when clearly empty,
+  and an unreadable listing is an error, not an empty folder.
+- **One cloud change that can't be applied** no longer blocks all later ones.
 - **Unsaved local edits could be dropped** when another device renamed a file
   to the same name or deleted the folder.
 - **Files in a folder renamed elsewhere** kept their old location.

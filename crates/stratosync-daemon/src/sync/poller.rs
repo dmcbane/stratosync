@@ -526,12 +526,22 @@ impl RemotePoller {
                     // stable item ID; falling back to the path match is
                     // a no-op for fresh data and back-compat for any
                     // pre-v0.13 row that hasn't been touched yet.
-                    let inode = self.db.upsert_remote_file_by_id_or_path(
+                    let inode = match self.db.upsert_remote_file_by_id_or_path(
                         self.mount_id, parent, &meta.name, &meta.path,
                         kind, meta.size, meta.mtime, meta.etag.as_deref(),
                         meta.item_id.as_deref(),
                         0, // generation is not used in delta mode
-                    ).await?;
+                    ).await {
+                        Ok(inode) => inode,
+                        // Failing here would repeat on every poll and stop
+                        // all syncing from the cloud. List the folder anew.
+                        Err(e) if stratosync_core::state::is_bad_change(&e) => {
+                            error!(path = %meta.path, "skipping a cloud change that can't be applied: {e:#}");
+                            self.db.relist_parent(self.mount_id, &meta.path).await?;
+                            continue;
+                        }
+                        Err(e) => return Err(e),
+                    };
 
                     // Drop any cached header — content may have changed.
                     crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
@@ -1058,5 +1068,52 @@ mod tests {
         poller(mid, Arc::clone(&db), backend, ignore).poll_once().await.expect("poll");
         assert!(db.get_by_remote_path(mid, "d/g").await.unwrap().is_none());
         assert!(db.get_by_remote_path(mid, "d/f").await.unwrap().is_some());
+    }
+
+    /// Two folders swap places by name while both contain `f` and `sub/g`.
+    #[tokio::test]
+    async fn delta_folder_renamed_over_another_merges_without_losing_edits() {
+        for (theirs, ours) in [(SyncStatus::Cached, SyncStatus::Cached), (SyncStatus::Cached, SyncStatus::Dirty),
+                               (SyncStatus::Dirty, SyncStatus::Cached), (SyncStatus::Dirty, SyncStatus::Dirty)] {
+            let (db, mid, backend, p) = delta_setup().await;
+            for (dir, status) in [("old", theirs), ("new", ours)] {
+                backend.push_change(modified(dir, dir, true));
+                backend.push_change(modified(&format!("{dir}/sub"), &format!("{dir}-sub"), true));
+                p.poll_once_delta().await.unwrap();
+                for (parent, name) in [(dir.to_string(), "f"), (format!("{dir}/sub"), "g")] {
+                    let d = db.get_by_remote_path(mid, &parent).await.unwrap().unwrap().inode;
+                    db.insert_file(&new_row(mid, d, &format!("{parent}/{name}"), FileKind::File, status)).await.unwrap();
+                }
+            }
+            backend.push_change(modified("new", "old", true));
+            p.poll_once_delta().await.expect("must not break polling");
+            assert_ne!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
+
+            assert!(db.get_by_remote_path(mid, "old").await.unwrap().is_none());
+            for (dir, name) in [("new", "f"), ("new/sub", "g")] {
+                let d = db.get_by_remote_path(mid, dir).await.unwrap().unwrap();
+                let kids = db.list_children(mid, d.inode).await.unwrap();
+                let dirty = kids.iter().filter(|k| k.status == SyncStatus::Dirty).count();
+                let want = [theirs, ours].iter().filter(|s| **s == SyncStatus::Dirty).count();
+                assert_eq!(dirty, want, "unsaved files in {dir} ({theirs:?}, {ours:?})");
+                assert!(kids.iter().any(|k| k.name == name));
+                assert!(kids.iter().all(|k| k.remote_path == format!("{dir}/{}", k.name)), "{kids:?}");
+            }
+        }
+    }
+
+    /// A change that can't be stored must not hold up all later ones.
+    #[tokio::test]
+    async fn delta_impossible_change_is_skipped() {
+        let (db, mid, backend, p) = delta_setup().await;
+        backend.push_change(modified("a", "a", true));
+        backend.push_change(modified("a/b", "b", true));
+        p.poll_once_delta().await.unwrap();
+        db.set_change_token(mid, "t0").await.unwrap();
+        backend.push_change(modified("a/b/a", "a", true)); // into itself
+        backend.push_change(modified("later", "l", false));
+        p.poll_once_delta().await.expect("skip it");
+        assert!(db.get_by_remote_path(mid, "later").await.unwrap().is_some());
+        assert_ne!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
     }
 }

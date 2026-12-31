@@ -1239,7 +1239,9 @@ impl StateDb {
         item_id:         Option<&str>,
         poll_generation: u64,
     ) -> Result<Inode> {
-        let conn = self.conn.lock().await;
+        let mut guard = self.conn.lock().await;
+        // All or nothing: dropping it on an error undoes everything.
+        let conn = guard.transaction()?;
 
         // Step 1: try matching by item_id first. This is the rename-
         // detection path.
@@ -1270,26 +1272,31 @@ impl StateDb {
                            AND NOT EXISTS (SELECT 1 FROM file_index c WHERE c.parent_inode=?1)",
                         params![inode as i64],
                     )?;
+                    conn.commit()?;
                     return Ok(ours);
                 }
-                // The new path may be taken by the item this one replaced.
-                // A folder there may still have rows inside: adopt them.
-                conn.execute(
-                    "UPDATE file_index SET parent_inode=?3 WHERE parent_inode=
-                       (SELECT inode FROM file_index WHERE mount_id=?1 AND remote_path=?2 AND inode != ?3)",
+                if in_subtree(&conn, inode, parent)? { return Err(BadChange.into()); }
+                let holder = conn.query_row(
+                    "SELECT inode, kind FROM file_index WHERE mount_id=?1 AND remote_path=?2 AND inode != ?3",
                     params![mount_id, remote_path, inode as i64],
-                )?;
-                conn.execute(
-                    "DELETE FROM file_index
-                     WHERE mount_id = ?1 AND remote_path = ?2 AND inode != ?3",
-                    params![mount_id, remote_path, inode as i64],
-                )?;
+                    |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
+                ).optional()?;
+                if let Some((holder, holder_kind)) = holder {
+                    // What it replaced. Only unsaved files in there matter.
+                    let rows = subtree(&conn, holder)?;
+                    let kept = !delete_rows(&conn, rows)?.iter().any(|r| r.0 == holder);
+                    if kept && (kind != FileKind::Directory || holder_kind != kind.as_str()) {
+                        // A folder with unsaved files in it: it stays.
+                        delete_rows(&conn, subtree(&conn, inode)?)?;
+                        conn.commit()?;
+                        return Ok(holder);
+                    }
+                    if kept { merge_folder(&conn, holder, inode)?; }
+                    // Show whatever we just forgot when it is next opened.
+                    conn.execute("UPDATE file_index SET dir_listed=NULL WHERE inode=?1", params![inode as i64])?;
+                }
                 // The cloud reports a renamed folder, not what is inside.
-                conn.execute(
-                    "UPDATE OR IGNORE file_index SET remote_path = ?3 || substr(remote_path, length(?2)+1)
-                     WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'",
-                    params![mount_id, current_path, remote_path],
-                )?;
+                move_paths(&conn, mount_id, &current_path, remote_path)?;
             }
             conn.execute(
                 "UPDATE file_index SET
@@ -1314,6 +1321,7 @@ impl StateDb {
                     poll_generation as i64, inode as i64,
                 ],
             )?;
+            conn.commit()?;
             return Ok(inode);
         }
 
@@ -1353,6 +1361,7 @@ impl StateDb {
             params![mount_id, remote_path],
             |r| r.get::<_, i64>(0),
         ).map(|i| i as u64)?;
+        conn.commit()?;
 
         Ok(inode)
     }
@@ -1561,16 +1570,114 @@ fn tree_row(r: &rusqlite::Row) -> rusqlite::Result<TreeRow> {
     })
 }
 
+/// A reported change that contradicts what we have, like a folder moved into
+/// itself (possible when changes arrive out of order).
+#[derive(Debug, thiserror::Error)]
+#[error("change can't be applied to the local index")]
+struct BadChange;
+
+/// True if the change itself is the problem, so that trying it again can't
+/// help. Not for trouble with the database, such as a full disk.
+pub fn is_bad_change(e: &anyhow::Error) -> bool {
+    e.is::<BadChange>() || e.downcast_ref::<rusqlite::Error>()
+        .is_some_and(|e| e.sqlite_error_code() == Some(rusqlite::ErrorCode::ConstraintViolation))
+}
+
+/// A row and everything inside it. Unsaved files are marked `keep`.
+fn subtree(conn: &Connection, inode: Inode) -> Result<Vec<TreeRow>> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE sub(inode) AS (
+             SELECT ?1 UNION SELECT f.inode FROM file_index f JOIN sub ON f.parent_inode = sub.inode)
+         SELECT f.inode, f.parent_inode, f.remote_path, f.cache_path,
+                f.status IN ('dirty','uploading','conflict')
+         FROM sub JOIN file_index f ON f.inode = sub.inode",
+    )?;
+    let rows = stmt.query_map(params![inode as i64], tree_row)?.collect::<rusqlite::Result<_>>()?;
+    Ok(rows)
+}
+
+fn in_subtree(conn: &Connection, top: Inode, inode: Inode) -> Result<bool> {
+    let mut stmt = conn.prepare(
+        "WITH RECURSIVE up(inode) AS (
+             SELECT ?1 UNION SELECT f.parent_inode FROM file_index f JOIN up ON f.inode = up.inode)
+         SELECT 1 FROM up WHERE inode = ?2",
+    )?;
+    Ok(stmt.exists(params![inode as i64, top as i64])?)
+}
+
+/// Move what is left in folder `from` into folder `into`, then remove `from`.
+/// Everything in `from` is unsaved, or a folder leading to something unsaved.
+fn merge_folder(conn: &Connection, from: Inode, into: Inode) -> Result<()> {
+    type Child = (Inode, String, String, String, bool);
+    let child = |r: &rusqlite::Row| -> rusqlite::Result<Child> {
+        Ok((r.get::<_, i64>(0)? as u64, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+    };
+    const COLS: &str = "SELECT inode, name, remote_path, kind, status IN ('dirty','uploading','conflict') FROM file_index";
+    let children = conn.prepare(&format!("{COLS} WHERE parent_inode=?1 AND inode != ?1"))?
+        .query_map(params![from as i64], child)?.collect::<rusqlite::Result<Vec<_>>>()?;
+    for (inode, name, path, kind, _) in children {
+        let twin = conn.query_row(
+            &format!("{COLS} WHERE parent_inode=?1 AND name=?2"), params![into as i64, name], child,
+        ).optional()?;
+        let (mut name, mut path) = (name, path);
+        if let Some((twin, _, _, twin_kind, unsaved)) = twin {
+            if kind == "dir" && twin_kind == "dir" {
+                merge_folder(conn, inode, twin)?;
+                continue;
+            }
+            if twin_kind == "dir" || unsaved {
+                // Two different unsaved things: keep both.
+                if kind == "dir" { return Err(BadChange.into()); }
+                let suffix = format!(".unsaved-{inode}");
+                name.push_str(&suffix);
+                path.push_str(&suffix);
+            } else {
+                conn.execute("DELETE FROM file_index WHERE inode=?1", params![twin as i64])?;
+            }
+        }
+        conn.execute("UPDATE file_index SET parent_inode=?2, name=?3, remote_path=?4 WHERE inode=?1",
+            params![inode as i64, into as i64, name, path])?;
+    }
+    conn.execute("DELETE FROM file_index WHERE inode=?1", params![from as i64])?;
+    Ok(())
+}
+
+/// Update the cloud paths inside a folder that moved from `old` to `new`.
+fn move_paths(conn: &Connection, mount_id: u32, old: &str, new: &str) -> Result<()> {
+    let inside = conn.prepare(
+        "SELECT inode, ?3 || substr(remote_path, length(?2)+1) FROM file_index
+         WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'",
+    )?.query_map(params![mount_id, old, new], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    for (inode, path) in inside {
+        // Left over from a row whose parent we didn't know; not if unsaved.
+        conn.execute(
+            "DELETE FROM file_index WHERE mount_id=?1 AND remote_path=?2 AND inode != ?3 AND kind='file'
+               AND status NOT IN ('dirty','uploading','conflict')",
+            params![mount_id, path, inode],
+        )?;
+        conn.execute("UPDATE file_index SET remote_path=?2 WHERE inode=?1", params![inode, path])?;
+    }
+    Ok(())
+}
+
+fn delete_unless_needed(conn: &mut Connection, rows: Vec<TreeRow>) -> Result<Vec<RemovedRow>> {
+    let tx = conn.transaction()?;
+    let gone = delete_rows(&tx, rows)?;
+    tx.commit()?;
+    Ok(gone)
+}
+
 /// Delete all rows not marked `keep`, except folders that contain a kept
 /// one: rows refer to their parent, so removing it first is an error.
-fn delete_unless_needed(conn: &mut Connection, rows: Vec<TreeRow>) -> Result<Vec<RemovedRow>> {
+/// Call inside a transaction.
+fn delete_rows(tx: &Connection, rows: Vec<TreeRow>) -> Result<Vec<RemovedRow>> {
     let parent: std::collections::HashMap<Inode, Inode> = rows.iter().map(|r| (r.inode, r.parent)).collect();
     let mut needed = std::collections::HashSet::new();
     for r in rows.iter().filter(|r| r.keep) {
         let mut at = Some(r.inode);
         while let Some(i) = at.filter(|i| needed.insert(*i)) { at = parent.get(&i).copied(); }
     }
-    let tx = conn.transaction()?;
     tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
     let mut gone = Vec::new();
     for r in rows {
@@ -1578,7 +1685,6 @@ fn delete_unless_needed(conn: &mut Connection, rows: Vec<TreeRow>) -> Result<Vec
         tx.execute("DELETE FROM file_index WHERE inode=?1", params![r.inode as i64])?;
         gone.push((r.inode, r.path, r.cache));
     }
-    tx.commit()?;
     Ok(gone)
 }
 
@@ -3419,17 +3525,7 @@ impl StateDb {
     /// Files with unsaved local changes stay, with the folders they are in.
     pub async fn remove_remote_tree(&self, inode: Inode) -> Result<Vec<RemovedRow>> {
         let mut conn = self.conn.lock().await;
-        let rows = {
-            let mut stmt = conn.prepare(
-                "WITH RECURSIVE sub(inode) AS (
-                     SELECT ?1 UNION SELECT f.inode FROM file_index f JOIN sub ON f.parent_inode = sub.inode)
-                 SELECT f.inode, f.parent_inode, f.remote_path, f.cache_path,
-                        f.status IN ('dirty','uploading','conflict')
-                 FROM sub JOIN file_index f ON f.inode = sub.inode",
-            )?;
-            let rows = stmt.query_map(params![inode as i64], tree_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
+        let rows = subtree(&conn, inode)?;
         delete_unless_needed(&mut conn, rows)
     }
 

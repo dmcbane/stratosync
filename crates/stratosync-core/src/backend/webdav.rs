@@ -42,6 +42,26 @@ impl WebDavBackend {
             format!("{}/{}", self.base_url, encoded)
         }
     }
+
+    /// The decoded path the server uses for `path` in its answers.
+    fn own_path(&self, path: &str) -> String { href_path(&self.url(path)) }
+
+    async fn propfind_children(&self, path: &str) -> Result<String, SyncError> {
+        let url = self.url(path);
+        debug!(%url, "webdav PROPFIND (depth 1)");
+
+        let resp = self.client.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml")
+            .body(r#"<?xml version="1.0"?><propfind xmlns="DAV:"><allprop/></propfind>"#)
+            .send().await
+            .map_err(|e| SyncError::Network(e.to_string()))?;
+
+        if resp.status().as_u16() != 207 {
+            return Err(http_error(resp.status().as_u16(), format!("PROPFIND {}: {}", path, resp.status())));
+        }
+        resp.text().await.map_err(|e| SyncError::Network(e.to_string()))
+    }
 }
 
 fn http_error(status: u16, msg: String) -> SyncError {
@@ -80,22 +100,8 @@ impl Backend for WebDavBackend {
     }
 
     async fn list(&self, path: &str) -> Result<Vec<RemoteMetadata>, SyncError> {
-        let url = self.url(path);
-        debug!(%url, "webdav PROPFIND (depth 1)");
-
-        let resp = self.client.request(reqwest::Method::from_bytes(b"PROPFIND").unwrap(), &url)
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml")
-            .body(r#"<?xml version="1.0"?><propfind xmlns="DAV:"><allprop/></propfind>"#)
-            .send().await
-            .map_err(|e| SyncError::Network(e.to_string()))?;
-
-        if !resp.status().is_success() && resp.status().as_u16() != 207 {
-            return Err(http_error(resp.status().as_u16(), format!("PROPFIND {}: {}", path, resp.status())));
-        }
-
-        let body = resp.text().await.map_err(|e| SyncError::Network(e.to_string()))?;
-        parse_propfind_list(path, &body)
+        let xml = self.propfind_children(path).await?;
+        parse_propfind_list(path, &self.own_path(path), &xml)
     }
 
     async fn list_recursive(&self, path: &str) -> Result<Vec<RemoteMetadata>, SyncError> {
@@ -224,9 +230,8 @@ impl Backend for WebDavBackend {
 
     async fn rmdir(&self, path: &str) -> Result<(), SyncError> {
         // DELETE on a folder takes everything in it along.
-        if !self.list(path).await?.is_empty() {
-            return Err(SyncError::Fatal(format!("{path}: directory not empty")));
-        }
+        let xml = self.propfind_children(path).await?;
+        check_empty_folder(&self.own_path(path), &xml)?;
         self.delete(path).await
     }
 
@@ -295,14 +300,51 @@ fn parse_propfind_single(path: &str, xml: &str) -> Result<RemoteMetadata, SyncEr
     })
 }
 
+/// Decoded path of an href, which may be a full URL. No trailing slash.
+fn href_path(href: &str) -> String {
+    let path = match href.split_once("://") {
+        Some((_, rest)) => rest.find('/').map_or("", |i| &rest[i..]),
+        None => href,
+    };
+    let path = path.replace("&amp;", "&");
+    urlencoding::decode(&path).map_or_else(|_| path.clone(), |p| p.into_owned())
+        .trim_end_matches('/').to_owned()
+}
+
+/// Number of opening `response` tags, whatever their prefix or attributes.
+fn count_responses(xml: &str) -> usize {
+    xml.split('<').skip(1).filter(|t| {
+        let name = t.split(|c: char| c.is_whitespace() || c == '>' || c == '/').next().unwrap_or("");
+        name.rsplit(':').next().is_some_and(|n| n.eq_ignore_ascii_case("response"))
+    }).count()
+}
+
+/// Ok only if the answer clearly describes the folder itself and nothing
+/// else. Deleting a folder deletes its contents, so any doubt is an error.
+fn check_empty_folder(own_path: &str, xml: &str) -> Result<(), SyncError> {
+    let unclear = || SyncError::Fatal(format!("{own_path}: can't tell from the server's answer whether it is empty"));
+    match count_responses(xml) {
+        0 => Err(unclear()),
+        1 if xml.contains("multistatus>") => match extract_xml_value(xml, "href") {
+            Some(href) if href_path(&href) == own_path => Ok(()),
+            _ => Err(unclear()),
+        },
+        1 => Err(unclear()),
+        _ => Err(SyncError::Fatal(format!("{own_path}: directory not empty"))),
+    }
+}
+
 /// Parse a multi-resource PROPFIND response (Depth: 1).
-fn parse_propfind_list(parent_path: &str, xml: &str) -> Result<Vec<RemoteMetadata>, SyncError> {
+fn parse_propfind_list(parent_path: &str, own_path: &str, xml: &str) -> Result<Vec<RemoteMetadata>, SyncError> {
     let mut entries = Vec::new();
 
     // Split on <D:response> or <d:response> boundaries
     let response_tag = if xml.contains("<D:response>") { "<D:response>" }
         else if xml.contains("<d:response>") { "<d:response>" }
-        else { return Ok(entries); };
+        else {
+            // Never report this as an empty folder: that means "deleted".
+            return Err(SyncError::Fatal(format!("PROPFIND {parent_path}: unrecognised answer")));
+        };
 
     let end_tag = response_tag.replace('<', "</");
 
@@ -311,15 +353,14 @@ fn parse_propfind_list(parent_path: &str, xml: &str) -> Result<Vec<RemoteMetadat
 
         // Extract href to get the path
         let href = extract_xml_value(chunk, "href").unwrap_or_default();
-        let href_decoded = urlencoding::decode(&href).unwrap_or_default();
-        let name = href_decoded.trim_end_matches('/').rsplit('/').next()
+        let href_decoded = href_path(&href);
+        // The folder itself is listed too. Compare the whole path: a child
+        // may have the same name.
+        if href_decoded == own_path { continue; }
+        let name = href_decoded.rsplit('/').next()
             .unwrap_or("").to_owned();
 
-        // Skip the parent directory itself
         if name.is_empty() { continue; }
-        let parent_name = Path::new(parent_path).file_name()
-            .and_then(|n| n.to_str()).unwrap_or("");
-        if name == parent_name && parent_path != "/" { continue; }
 
         let is_dir = chunk.contains("<D:collection") || chunk.contains("<d:collection")
             || chunk.contains("DAV:collection");
@@ -382,4 +423,39 @@ fn parse_http_date(s: &str) -> Option<SystemTime> {
             chrono::DateTime::parse_from_rfc3339(s).ok()
                 .map(SystemTime::from)
         })
+}
+
+#[cfg(test)]
+mod folder_tests {
+    use super::*;
+
+    fn xml(tag: &str, close: &str, hrefs: &[&str]) -> String {
+        let items: String = hrefs.iter().map(|h| format!("<{tag}><D:href>{h}</D:href></{close}>")).collect();
+        format!("<D:multistatus xmlns:D=\"DAV:\">{items}</D:multistatus>")
+    }
+
+    #[test]
+    fn only_a_clearly_empty_folder_may_be_deleted() {
+        let own = "/dav/my photos";
+        for (tag, close) in [("D:response", "D:response"), ("response", "response"), ("x:response a=\"b\"", "x:response")] {
+            assert!(check_empty_folder(own, &xml(tag, close, &["/dav/my%20photos/"])).is_ok(), "{tag}");
+            assert!(check_empty_folder(own, &xml(tag, close, &["http://h:1/dav/my%20photos/"])).is_ok());
+            // Including a child with the folder's own name.
+            let full = check_empty_folder(own, &xml(tag, close, &["/dav/my%20photos/", "/dav/my%20photos/my%20photos/"]));
+            assert!(full.unwrap_err().to_string().contains("not empty"), "{tag}");
+            assert!(check_empty_folder(own, &xml(tag, close, &["/dav/my%20photos/a"])).is_err(), "not the folder itself");
+        }
+        let whole = xml("D:response", "D:response", &["/dav/my%20photos/"]);
+        for bad in ["", "<html>login</html>", &whole[..whole.len() - 20]] {
+            assert!(check_empty_folder(own, bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn listing_shows_a_child_named_like_its_parent() {
+        let x = xml("D:response", "D:response", &["/dav/a/", "/dav/a/a/", "/dav/a/b"]);
+        let names: Vec<_> = parse_propfind_list("a", "/dav/a", &x).unwrap().into_iter().map(|m| m.path).collect();
+        assert_eq!(names, ["a/a", "a/b"]);
+        assert!(parse_propfind_list("a", "/dav/a", "<html></html>").is_err(), "not an empty folder");
+    }
 }
