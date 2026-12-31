@@ -32,3 +32,10 @@ combined with an advancing token is data loss, never "skip and carry on".
   Any change to rows made outside a FUSE callback must be passed on to the
   kernel (`KernelCache::forget`), never from inside a callback: it can block
   until that callback is answered.
+
+**Follow-up (beta.26):** With the listing complete, applying it failed on
+`UNIQUE constraint failed: parent_inode, name`. 186 rows sat in the folder
+`Songs` but had paths under `songs`, from a rename by an older version that
+didn't move the children's paths. Migration 0014 rebuilds such paths from the
+tree. This only showed up by rehearsing the update on a copy of a real
+database: old data holds states the current code can no longer create.

@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.26] - 2026-12-31
+
+### Fixed
+
+- **Files in a folder renamed by an older version** kept their old path. They
+  could not be opened, and one of them was enough to make a full listing fail.
+  Such paths are repaired once, when the database is upgraded.
+- One item that can't be applied no longer throws away a whole full listing.
+  It is logged and its folder is listed again when next opened.
+
 ## [0.13.0-beta.25] - 2026-12-31
 
 ### Fixed

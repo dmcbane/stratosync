@@ -378,6 +378,7 @@ impl RemotePoller {
             dir.map_or(vec![], |d| vec![(d, None), (d, Some(name.to_owned()))])
         };
         let mut stale: Vec<Stale> = Vec::new();
+        let mut skipped_bad: Vec<&str> = Vec::new();
 
         for meta in &to_upsert {
             let kind = if meta.is_dir { FileKind::Directory } else { FileKind::File };
@@ -410,7 +411,21 @@ impl RemotePoller {
                 kind, meta.size, meta.mtime, meta.etag.as_deref(),
                 meta.item_id.as_deref(),
                 generation,
-            ).await?;
+            ).await;
+            let inode = match inode {
+                Ok(inode) => inode,
+                // Don't throw away the whole listing for one item.
+                Err(e) if stratosync_core::state::is_bad_change(&e) => {
+                    error!(path = %meta.path, "skipping a listed item that can't be applied: {e:#}");
+                    let old = meta.item_id.as_deref().and_then(|id| old_paths.get(id)).copied();
+                    // Still in the cloud, so not to be removed below.
+                    unchanged_inodes.extend(old.into_iter().chain([meta.path.as_str()])
+                        .filter_map(|p| db_snapshot.get(p)).map(|s| s.inode));
+                    skipped_bad.push(meta.path.as_str());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
 
             // Drop any pre-fetched header for this inode — the
             // remote content just changed, so the cached bytes are
@@ -467,6 +482,7 @@ impl RemotePoller {
             Ok(_) => {}
             Err(e) => warn!("batch_mark_dirs_listed failed: {e}"),
         }
+        for path in skipped_bad { self.db.relist_parent(self.mount_id, path).await?; }
 
         debug!(
             mount_id    = self.mount_id,
@@ -1381,5 +1397,25 @@ mod tests {
             assert!(had(FUSE_ROOT_INODE, None) && had(edited, None), "full={full}");
             assert!(!had(same, None) && !had(FUSE_ROOT_INODE, Some("same")), "full={full}");
         }
+    }
+
+    /// Listing a huge drive takes an hour: one odd row must not waste it.
+    #[tokio::test]
+    async fn full_poll_skips_what_cannot_be_applied() {
+        let (db, mid, backend, p) = delta_setup().await;
+        let dir = db.insert_file(&new_row(mid, FUSE_ROOT_INODE, "Songs", FileKind::Directory, SyncStatus::Remote)).await.unwrap();
+        let mut odd = new_row(mid, dir, "x", FileKind::File, SyncStatus::Remote);
+        odd.remote_path = "songs/x".into();
+        db.insert_file(&odd).await.unwrap();
+        db.touch_local_change_at(mid, 0).await.unwrap();
+        backend.seed_dir("Songs");
+        for f in ["Songs/x", "Songs/y", "other"] { backend.seed_file(f, b"1"); }
+
+        p.poll_once().await.unwrap();
+        for f in ["Songs/y", "other"] { assert!(db.get_by_remote_path(mid, f).await.unwrap().is_some(), "{f}"); }
+        // Shown the next time the folder is opened.
+        assert!(db.get_by_inode(dir).await.unwrap().unwrap().dir_listed.is_none());
+        p.poll_once().await.unwrap();
+        assert!(db.get_by_remote_path(mid, "Songs/x").await.unwrap().is_some());
     }
 }

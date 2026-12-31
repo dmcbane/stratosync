@@ -1880,6 +1880,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0011", include_str!("migrations/0011_clear_stale_upload_health.sql")),
     ("0012", include_str!("migrations/0012_local_change_at.sql")),
     ("0013", include_str!("migrations/0013_full_listing_due.sql")),
+    ("0014", include_str!("migrations/0014_repair_paths.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -1918,6 +1919,38 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    /// An older version renamed a folder but not the paths of what is in it.
+    #[tokio::test]
+    async fn paths_that_do_not_fit_their_folder_are_repaired() {
+        let (db, mid, root) = setup_db_with_mount().await;
+        let add = |parent, name: &str, path: &str, kind, status| {
+            let row = NewFileEntry {
+                mount_id: mid, parent, name: name.into(), remote_path: path.into(), kind, size: 1,
+                mtime: SystemTime::now(), etag: None, status, cache_path: None, cache_size: None,
+            };
+            let db = &db;
+            async move { db.insert_file(&row).await.unwrap() }
+        };
+        use {FileKind::{Directory as D, File as F}, SyncStatus::{Conflict, Remote}};
+        let songs = add(root, "Songs", "Songs", D, Remote).await;
+        let sub = add(songs, "sub", "songs/sub", D, Remote).await;
+        let deep = add(sub, "ünï.mkv", "songs/sub/ünï.mkv", F, Remote).await;
+        // Each has the path the other one should have.
+        let a = add(songs, "a", "Songs/b", F, Remote).await;
+        let b = add(songs, "b", "Songs/a", F, Remote).await;
+        let fine = add(root, "fine", "fine", F, Remote).await;
+        // Kept under another path on purpose.
+        let conflict_path = ".stratosync-conflicts/Songs/c.conflict.1.x";
+        let conflict = add(songs, "c.conflict.1.x", conflict_path, F, Conflict).await;
+
+        db.conn.lock().await.execute("DELETE FROM schema_migrations WHERE version='0014'", []).unwrap();
+        db.migrate().await.unwrap();
+        for (inode, path) in [(root, "/"), (songs, "Songs"), (sub, "Songs/sub"), (deep, "Songs/sub/ünï.mkv"),
+                              (a, "Songs/a"), (b, "Songs/b"), (fine, "fine"), (conflict, conflict_path)] {
+            assert_eq!(db.get_by_inode(inode).await.unwrap().unwrap().remote_path, path);
+        }
+    }
 
     #[tokio::test]
     async fn migration_is_idempotent() {
