@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.28] - 2026-12-31
+
+### Fixed
+
+- **OneDrive accounts with a Personal Vault could not be listed in full.** The
+  vault is locked for every program, and rclone fails the whole listing over
+  it. Everything else is now listed, and the vault stays visible as a folder.
+- **Saving a file again just as its upload began could cause a conflict with
+  yourself.** The version that reached the cloud was not recorded as our own.
+
 ## [0.13.0-beta.27] - 2026-12-31
 
 ### Fixed

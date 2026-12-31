@@ -654,15 +654,15 @@ async fn run_upload(
         }
         Err(e) => return Err(e),
     };
+    if db.get_by_inode(inode).await?.is_none() {
+        // Replaced while uploading: this is the version the new file replaces.
+        // First of all, as the size may differ if rclone read the new file.
+        db.set_base_etag(mount_id, &entry.remote_path, meta.etag.as_deref()).await?;
+        return Ok(Uploaded::Done);
+    }
     if meta.size != size && changed_meanwhile(db, inode).await? == Uploaded::Done {
         return Err(SyncError::Transient(format!(
             "cloud has {} bytes after uploading {size}", meta.size)));
-    }
-
-    if db.get_by_inode(inode).await?.is_none() {
-        // Replaced while uploading: this is the version the new file replaces.
-        db.set_base_etag(mount_id, &entry.remote_path, meta.etag.as_deref()).await?;
-        return Ok(Uploaded::Done);
     }
     if !db.set_uploaded(inode, meta.size, meta.etag.as_deref(), meta.mtime, meta.size).await? {
         info!(inode, path = %entry.remote_path, "changed during upload; uploading again");
@@ -885,16 +885,55 @@ mod tests {
     async fn run_upload_with(db: &Arc<StateDb>, mount_id: u32, inode: Inode, open: &OpenTable)
         -> Result<Uploaded, SyncError>
     {
+        run_upload_to(Arc::new(stratosync_core::backend::mock::MockBackend::default()),
+            db, mount_id, inode, open).await
+    }
+
+    async fn run_upload_to(backend: Arc<dyn Backend>, db: &Arc<StateDb>, mount_id: u32,
+        inode: Inode, open: &OpenTable) -> Result<Uploaded, SyncError>
+    {
         let dir = tempfile::tempdir().unwrap();
         let base_store = Arc::new(BaseStore::new(dir.path().join(".bases")).unwrap());
-        let backend: Arc<dyn Backend> =
-            Arc::new(stratosync_core::backend::mock::MockBackend::default());
         let (tx, _rx) = mpsc::channel(8);
         run_upload(
             inode, mount_id, db, &backend, &base_store,
             &Arc::new(SyncConfig::default()), 0, tx,
             &RemoteOps::new(mount_id, Arc::clone(db), Arc::clone(&backend)), open,
         ).await
+    }
+
+    /// Saved over (by rename) after the upload measured the file, but before
+    /// rclone read it. The cloud then has our own new content, which the next
+    /// upload took for someone else's change: a conflict with ourselves.
+    #[tokio::test]
+    async fn file_replaced_during_upload_leaves_the_right_base() {
+        let (db, mid, old) = make_db_with_inode("/doc", 3).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("doc");
+        std::fs::write(&cache, b"old").unwrap();
+        let root = stratosync_core::types::FUSE_ROOT_INODE;
+        db.rename_entry(old, root, "doc", "/doc", Some(&cache)).await.unwrap();
+        db.set_status(old, SyncStatus::Dirty).await.unwrap();
+
+        let backend = stratosync_core::backend::mock::MockBackend::default();
+        let (started, go) = backend.hold_uploads();
+        let (db2, b2) = (Arc::clone(&db), backend.clone());
+        let upload = tokio::spawn(async move {
+            run_upload_to(Arc::new(b2), &db2, mid, old, &OpenTable::default()).await
+        });
+        started.notified().await;
+        db.delete_entry(old).await.unwrap();
+        std::fs::write(&cache, b"newer").unwrap();
+        let new = db.insert_file(&NewFileEntry {
+            mount_id: mid, parent: root, name: "doc".into(), remote_path: "/doc".into(),
+            kind: FileKind::File, size: 5, mtime: SystemTime::now(), etag: Some("before".into()),
+            status: SyncStatus::Dirty, cache_path: Some(cache), cache_size: Some(5),
+        }).await.unwrap();
+        go.notify_one();
+
+        assert_eq!(upload.await.unwrap().unwrap(), Uploaded::Done);
+        let row = db.get_by_inode(new).await.unwrap().unwrap();
+        assert_eq!((row.etag.as_deref(), row.status), (Some("mock-5"), SyncStatus::Dirty));
     }
 
     /// A rename moves the local file and then updates the row. An upload

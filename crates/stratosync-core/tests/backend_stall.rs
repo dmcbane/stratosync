@@ -202,3 +202,42 @@ async fn full_listing_may_be_silent_longer_than_a_transfer() {
         .with_stall_timeout(Duration::from_secs(1));
     assert!(be.list_recursive("/").await.expect("not a stall").is_empty());
 }
+
+/// OneDrive's Personal Vault is locked for every program, whatever it is
+/// called in the account's language. rclone then fails the whole listing.
+#[tokio::test]
+async fn full_listing_leaves_out_a_locked_folder() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_fake_rclone(tmp.path(), r#"#!/usr/bin/env bash
+vault='{"Path":"Tre[s]or","Name":"Tre[s]or","Size":-1,"ModTime":"2024-11-29T12:01:53Z","IsDir":true}'
+file='{"Path":"a.txt","Name":"a.txt","Size":1,"ModTime":"2024-11-29T12:01:53Z","IsDir":false}'
+case "$*" in
+  *--recursive*'--exclude /Tre\[s\]or/**'*) echo "[$file]" ;;
+  *--recursive*) echo "[$vault,$file"
+    echo '{"level":"error","msg":"error listing: couldn'"'"'t list files: invalidRequest: invalidResourceId: ObjectHandle is Invalid","object":"Tre[s]or"}' >&2
+    echo 'Failed to lsjson with 2 errors' >&2; exit 1 ;;
+  *) echo "[$vault,$file]" ;;
+esac
+"#);
+    let be = RcloneBackend::with_binary("fake:/", &script);
+    let mut paths: Vec<_> = be.list_recursive("/").await.expect("the rest can be listed")
+        .into_iter().map(|m| (m.path, m.is_dir)).collect();
+    paths.sort();
+    assert_eq!(paths, [("Tre[s]or".to_owned(), true), ("a.txt".to_owned(), false)]);
+}
+
+/// Any other folder that can't be listed must fail the listing: what is in
+/// it would look deleted.
+#[tokio::test]
+async fn full_listing_fails_if_a_folder_cannot_be_read() {
+    for line in [
+        r#"{"level":"error","msg":"error listing: couldn't list files: 503 try later","object":"Docs"}"#,
+        r#"{"level":"error","msg":"error listing: invalidResourceId: ObjectHandle is Invalid","object":"Docs/sub"}"#,
+    ] {
+        let tmp = tempfile::tempdir().unwrap();
+        let script = write_fake_rclone(tmp.path(), &format!(
+            "#!/usr/bin/env bash\ncase \"$*\" in *--exclude*) echo '[]'; exit 0;; esac\necho '['\ncat >&2 <<'X'\n{line}\nX\nexit 1\n"));
+        let be = RcloneBackend::with_binary("fake:/", &script);
+        assert!(be.list_recursive("/").await.is_err(), "{line}");
+    }
+}

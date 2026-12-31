@@ -177,6 +177,23 @@ fn parse_rclone_error(stderr: &str) -> String {
     }
 }
 
+/// Top-level folders that OneDrive won't open for any program: its Personal
+/// Vault. rclone fails the whole listing because of it.
+fn locked_folders(stderr: &str) -> Vec<String> {
+    stderr.lines()
+        .filter_map(|l| serde_json::from_str::<serde_json::Value>(l.trim()).ok())
+        .filter(|v| v["msg"].as_str().is_some_and(|m|
+            m.contains("invalidResourceId") && m.contains("ObjectHandle is Invalid")))
+        .filter_map(|v| v["object"].as_str().map(str::to_owned))
+        .filter(|f| !f.is_empty() && !f.contains('/'))
+        .collect()
+}
+
+/// A name as an rclone filter that matches only that name.
+fn escape_glob(name: &str) -> String {
+    name.chars().flat_map(|c| "\\*?[]{}".contains(c).then_some('\\').into_iter().chain([c])).collect()
+}
+
 /// `(stats.bytes, stats.totalBytes)` from a JSON-log stats line.
 fn parse_json_stats(line: &str) -> Option<(u64, Option<u64>)> {
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -540,6 +557,20 @@ impl RcloneBackend {
         progress: tokio::sync::mpsc::Sender<u64>,
         stall_timeout: Duration,
     ) -> Result<Vec<u8>, SyncError> {
+        self.run_watched_raw(args, progress, stall_timeout).await?.map_err(|(code, stderr)| {
+            let msg = parse_rclone_error(&stderr);
+            debug!(code, stderr = %msg, "rclone non-zero exit (with-progress)");
+            classify_failure(code, msg)
+        })
+    }
+
+    /// `run_watched`, with rclone's exit code and error output if it failed.
+    async fn run_watched_raw(
+        &self,
+        args: &[&str],
+        progress: tokio::sync::mpsc::Sender<u64>,
+        stall_timeout: Duration,
+    ) -> Result<Result<Vec<u8>, (i32, String)>, SyncError> {
         use std::process::Stdio;
         use tokio::io::{AsyncBufReadExt, BufReader};
         use tokio::process::Command as TokioCommand;
@@ -656,13 +687,9 @@ impl RcloneBackend {
         }
 
         if status.success() {
-            return Ok(stdout_bytes);
+            return Ok(Ok(stdout_bytes));
         }
-
-        let code = status.code().unwrap_or(-1);
-        let msg  = parse_rclone_error(&stderr_str);
-        debug!(code, stderr = %msg, "rclone non-zero exit (with-progress)");
-        Err(classify_failure(code, msg))
+        Ok(Err((status.code().unwrap_or(-1), stderr_str)))
     }
 
     /// Metadata of a file we just uploaded. The cloud's listing can lag
@@ -774,10 +801,29 @@ impl Backend for RcloneBackend {
         // time limit as long as rclone keeps listing. It prints a folder only
         // once it has all of it, and notices dead connections itself.
         const LONGEST_SILENCE: Duration = Duration::from_secs(30 * 60);
-        let (progress, _) = tokio::sync::mpsc::channel(1);
-        let bytes = self.run_watched(&["lsjson", "--recursive", "--hash", &rp], progress,
-            LONGEST_SILENCE.max(self.stall_timeout)).await?;
-        Self::parse_lsjson(&bytes)
+        let mut locked: Vec<String> = Vec::new();
+        let bytes = loop {
+            let mut args = vec!["lsjson", "--recursive", "--hash", &rp];
+            let filters: Vec<String> = locked.iter().map(|f| format!("/{}/**", escape_glob(f))).collect();
+            for f in &filters { args.extend(["--exclude", f]); }
+            let (progress, _) = tokio::sync::mpsc::channel(1);
+            let (code, stderr) = match self.run_watched_raw(&args, progress,
+                LONGEST_SILENCE.max(self.stall_timeout)).await? {
+                Ok(bytes) => break bytes,
+                Err(e) => e,
+            };
+            let mut more = locked_folders(&stderr);
+            more.retain(|f| !locked.contains(f));
+            if more.is_empty() { return Err(classify_failure(code, parse_rclone_error(&stderr))); }
+            warn!(remote = %rp, folders = ?more, "the cloud keeps these folders locked; listing everything else");
+            locked.append(&mut more);
+        };
+        let mut found = Self::parse_lsjson(&bytes)?;
+        if !locked.is_empty() {
+            // The folders themselves are there, only not what is in them.
+            found.extend(self.list(path).await?.into_iter().filter(|m| locked.contains(&m.name)));
+        }
+        Ok(found)
     }
 
     async fn download(&self, remote: &str, local: &Path) -> Result<(), SyncError> {
@@ -1184,6 +1230,7 @@ pub mod mock {
         change_token:    u64,
         /// If set, `changes_since` returns this error instead of draining.
         delta_error:     Option<SyncError>,
+        hold_uploads:    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
     impl MockBackend {
@@ -1266,6 +1313,14 @@ pub mod mock {
             self.inner.lock().unwrap().delta_enabled = true;
         }
 
+        /// Uploads signal the first and wait for the second before they read
+        /// the local file.
+        pub fn hold_uploads(&self) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+            let pair = (Arc::default(), Arc::default());
+            self.inner.lock().unwrap().hold_uploads = Some(Clone::clone(&pair));
+            pair
+        }
+
         pub fn clear_failures(&self) { self.inner.lock().unwrap().fail_paths.clear(); }
 
         /// Push a change that will be returned by the next `changes_since` call.
@@ -1338,6 +1393,11 @@ pub mod mock {
             remote:   &str,
             _if_match: Option<&str>,
         ) -> Result<RemoteMetadata, SyncError> {
+            let hold = self.inner.lock().unwrap().hold_uploads.clone();
+            if let Some((started, go)) = hold {
+                started.notify_one();
+                go.notified().await;
+            }
             let data = tokio::fs::read(local).await?;
             let meta = RemoteMetadata {
                 path:      remote.to_owned(),
