@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [0.13.0-beta.22] - 2026-10-04
+## [0.13.0-beta.22] - 2026-12-31
 
 ### Fixed
 - **The transfer stall watchdog could never fire.** It treated every
@@ -16,6 +16,16 @@ All notable changes to this project will be documented in this file.
   dashboard's 3 s fetch timeout.** Upload-queue snapshots were requested
   one mount at a time, each allowed 1 s. They are now requested
   concurrently under a single 1 s limit.
+- **Arch `PKGBUILD` produced an invalid version from beta tags.** The
+  computed `pkgver` contained a `-`, which `makepkg` rejects, and the
+  fallback for untagged checkouts never applied.
+
+### Changed
+- **`Cargo.lock` is now committed**, so builds are reproducible. It holds
+  dependency versions that build on Rust 1.85, the documented minimum;
+  the newest versions of some dependencies need 1.88.
+- The Debian, RPM and Arch packaging files are updated to this version,
+  and the Debian and RPM ones now require Rust 1.85.
 
 ## [0.13.0-beta.21] - 2026-10-04
 

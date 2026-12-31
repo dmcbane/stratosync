@@ -85,7 +85,7 @@ contrib/
   systemd/             stratosyncd.service user unit
 docs/
   architecture/        Design docs for each subsystem
-  ROADMAP.md           5-phase implementation plan
+  ROADMAP.md           Phased implementation plan
 install.sh             Build + install script
 setup_repo.sh          GitHub repo creation script
 ```
@@ -108,7 +108,8 @@ The **upload model**: writes go to the local cache file immediately. A debounced
 - [x] Phase 2: Bidirectional sync (write, create, mkdir, unlink, rmdir, rename, fsync, upload queue, conflict resolver, LRU cache, inotify watcher, remote poller)
 - [x] Phase 3: Conflict resolution & safety (3-way merge, delta APIs, conflicts CLI, desktop notifications, xattr sync status)
 - [x] Phase 4: Performance & UX (pin/unpin, range hydration, prefetch, WebDAV sidecar, Nautilus extension, tray indicator, packaging)
-- [ ] Phase 5: Selective sync, bandwidth scheduling, Prometheus metrics
+- [x] Phase 5: Selective sync, bandwidth scheduling, file versioning, Prometheus metrics (encrypted cache deferred)
+- [x] Phase 6: File manager integration (Nautilus / Nemo / Caja, Dolphin, PCManFM, Thunar)
 
 ## Releasing
 

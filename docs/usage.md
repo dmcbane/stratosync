@@ -50,12 +50,14 @@ stratosync dashboard [--snapshot]       Live TUI of daemon state
 stratosync config show|test|edit        Configuration management
 stratosync pin <path>                   Pin file/dir for offline use
 stratosync unpin <path>                 Remove an offline pin
+stratosync push <path>                  Upload a file or directory now
 stratosync conflicts [SUB]              List/resolve conflict files
 stratosync versions list <path>         List recorded file versions
 stratosync versions restore <path> --index N
                                         Restore a recorded version
+stratosync cache clear                  Drop hydrated files; re-download on access
 stratosync daemon <action>              Control the stratosyncd user service
-stratosync completion                   Print shell-completion setup
+stratosync completions                  Print shell-completion setup
 ```
 
 Each is described below.
@@ -111,6 +113,18 @@ stratosync unpin ~/GoogleDrive/important.pdf
 Pinned files are eagerly hydrated and excluded from LRU eviction. Pin state
 persists across daemon restarts. `stratosync status` shows the pinned count.
 
+### `push` — upload now
+
+```bash
+stratosync push ~/GoogleDrive/report.pdf        # single file
+stratosync push ~/GoogleDrive/WorkDocs/         # every file in a directory
+```
+
+Uploads local changes immediately, bypassing the 2 s debounce and any
+bandwidth window. The daemon must be running. Files that are already synced
+are reported as such; files that aren't hydrated, are stale, or are in
+conflict are refused.
+
 ### `conflicts` — see and resolve conflict siblings
 
 ```bash
@@ -142,10 +156,24 @@ are content-addressed and deduplicated against the 3-way-merge base store.
 Disable per-mount with `version_retention = 0`. See [Versioning](#file-versioning)
 below for the full picture.
 
-### `completion` — shell completions
+### `cache clear` — drop hydrated files
 
 ```bash
-stratosync completion          # prints setup instructions for bash/zsh/fish
+stratosync daemon stop                          # refuses to run while the daemon is up
+stratosync cache clear --mount gdrive           # one mount
+stratosync cache clear --all                    # every enabled mount
+```
+
+Deletes cached file content so the next access downloads it again. Use it when
+the local cache has drifted from the cloud. Files with unsynced work (dirty,
+uploading, or in conflict) are always kept, and pinned files are kept unless you
+pass `--include-pinned`. `--yes` skips the confirmation prompt; `--force` skips
+the running-daemon check.
+
+### `completions` — shell completions
+
+```bash
+stratosync completions         # prints setup instructions for bash/zsh/fish
 ```
 
 ---

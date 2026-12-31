@@ -9,7 +9,7 @@ Release with all artifacts attached and auto-generated release notes.
 
 1. **Decide the version**, in Cargo SemVer form. Examples:
    - `0.12.0` — stable
-   - `0.12.0-beta.1` — pre-release (GitHub auto-flags pre-release on the tag)
+   - `0.12.0-beta.1` — pre-release (the workflow doesn't flag it as one on GitHub)
    - `0.12.1` — patch on top of an existing minor
 
 2. **Bump the workspace version** in `Cargo.toml`:
@@ -97,11 +97,12 @@ For a release that's already been distributed, **don't move the tag** —
 cut a new patch release (e.g. `v0.12.0-beta.2`) instead. The `Cargo.toml`
 SemVer pin discipline will protect downstream consumers.
 
-## Updating example download URLs in docs
+## Updating download URLs in docs
 
-The Quick Start sections in `README.md`, `docs/index.html`, and
-`docs/installation.md` reference specific filenames like
-`stratosync_0.12.0_amd64.deb`. These are illustrative — the page tells
-users to "replace `0.12.0` with the latest release version" — but worth
-keeping current. There's no automation; bump them as part of the
-version-bump PR.
+`docs/index.html` and `docs/installation.md` link to one specific release
+(`releases/download/vVERSION/...`), so the links keep working after later
+releases but point at an old version until bumped. Update them as part of the
+version-bump PR; they go live once the release is published.
+
+GitHub replaces `~` with `.` in asset names, so the RPM for `0.12.0-beta.2` is
+downloaded as `stratosync-0.12.0.beta.2-1.x86_64.rpm`.

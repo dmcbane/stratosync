@@ -51,24 +51,24 @@ rclone about <remote_name>:  # show storage quota
 
 ### Option A: Pre-built packages (recommended)
 
-Replace `0.12.0` with the [latest release version](https://github.com/dmcbane/stratosync/releases/latest) and `amd64`/`x86_64` with `arm64`/`aarch64` for ARM:
+These commands install v0.13.0-beta.22. For other versions, copy the links from the [releases page](https://github.com/dmcbane/stratosync/releases). On ARM, replace `amd64`/`x86_64` with `arm64`/`aarch64`:
 
 ```bash
 # Debian / Ubuntu
-curl -LO https://github.com/dmcbane/stratosync/releases/latest/download/stratosync_0.12.0_amd64.deb
-sudo dpkg -i stratosync_0.12.0_amd64.deb
+curl -LO https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync_0.13.0-beta.22_amd64.deb
+sudo dpkg -i stratosync_0.13.0-beta.22_amd64.deb
 
 # Fedora / RHEL
-curl -LO https://github.com/dmcbane/stratosync/releases/latest/download/stratosync-0.12.0-1.x86_64.rpm
-sudo dnf install ./stratosync-0.12.0-1.x86_64.rpm
+curl -LO https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0.beta.22-1.x86_64.rpm
+sudo dnf install ./stratosync-0.13.0.beta.22-1.x86_64.rpm
 
 # Arch Linux (AUR)
 yay -S stratosync-git
 
 # Any distro (tarball)
-curl -LO https://github.com/dmcbane/stratosync/releases/latest/download/stratosync-0.12.0-linux-x86_64.tar.gz
-tar xzf stratosync-0.12.0-linux-x86_64.tar.gz
-sudo cp stratosync-0.12.0-linux-x86_64/stratosync* /usr/local/bin/
+curl -LO https://github.com/dmcbane/stratosync/releases/download/v0.13.0-beta.22/stratosync-0.13.0-beta.22-linux-x86_64.tar.gz
+tar xzf stratosync-0.13.0-beta.22-linux-x86_64.tar.gz
+sudo cp stratosync-0.13.0-beta.22-linux-x86_64/stratosync* /usr/local/bin/
 ```
 
 ### Option B: Build from source
