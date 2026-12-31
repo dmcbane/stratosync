@@ -331,13 +331,36 @@ Every part of the daemon has to respect the waiting state:
 | Deleted in the cloud | Keep the local file; record it as "deleted there". |
 | Eviction, `cache clear` | Skip: this may be the newest version. |
 | Rename | Allowed. The cloud file keeps its old name until the choice is made. |
-| Delete | Counts as choosing "keep cloud", so the file comes back. |
+| Delete | Counts as choosing "keep cloud", so the file comes back. See below. |
+| Replaced by a rename, as many programs save | An edit, not a delete. |
 
 Already in place since 0.13.0-beta.23: the poller, full-listing cleanup and
 eviction leave `conflict` rows alone. Before that, a waiting file would have
 become `stale` and been overwritten by the next open. **Still missing:** a
 write currently turns any row `dirty`, which would upload over the cloud
 version, so this must change before `conflict` rows may hold local content.
+
+### Deleting a waiting file
+
+A delete could mean "drop my version" or "remove this file everywhere". The
+second would also delete changes made elsewhere that the user may never have
+seen, so it counts as "keep cloud":
+
+1. The file comes back with the cloud version, as a normal synced file.
+2. A notification says: "report.pdf is back with the cloud version. Delete it
+   again to remove it everywhere." That second delete is an ordinary one.
+3. The safety copy, if there is one, stays in `.stratosync-conflicts/` for 30
+   days in case the delete was a mistake, and is then removed. It doesn't
+   count as a waiting conflict.
+
+If the file was deleted in the cloud too, it stays deleted, without a
+notification.
+
+The file comes back after a few seconds, not at once: some programs save by
+deleting the file and creating it again. A new file with the same name in that
+time is an edit, and the conflict keeps waiting. Deleting a whole folder with
+waiting files in it fails with "directory not empty" if the files are known to
+come back; several of them give one notification.
 
 ### Applying a choice
 
@@ -372,10 +395,7 @@ and the CLI.
 
 Tests needed in `tests/transfer-lab`: decide later, then restart, then each
 choice; edits while waiting; a file above the copy limit, and one that grows
-past it, with "keep both"; the cloud version changing between question and
+past it, with "keep both"; deleting a waiting file, also by a program that
+saves through delete and create; the cloud version changing between question and
 answer; the cloud file deleted while waiting; 50 conflicts at once; and other
 files still syncing meanwhile.
-
-### Open question
-
-- Should "delete" while waiting ask, instead of meaning "keep cloud"?
