@@ -16,21 +16,12 @@
 //! `RcloneBackend::with_binary` constructor) so they exercise the real
 //! `run_with_progress` path with no cloud, no FUSE, and no network.
 
-use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
+mod common;
+
 use std::time::Duration;
 
+use common::write_fake_rclone;
 use stratosync_core::{Backend, RcloneBackend, SyncError};
-
-/// Write `body` as an executable fake-rclone script and return its path.
-fn write_fake_rclone(dir: &Path, body: &str) -> PathBuf {
-    let p = dir.join("fake-rclone");
-    std::fs::write(&p, body).unwrap();
-    let mut perms = std::fs::metadata(&p).unwrap().permissions();
-    perms.set_mode(0o755);
-    std::fs::set_permissions(&p, perms).unwrap();
-    p
-}
 
 /// Run a download through the backend with a 1 s stall timeout, against
 /// the given fake-rclone body. Returns the `download_with_progress`
