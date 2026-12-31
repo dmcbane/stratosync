@@ -17,7 +17,7 @@ use dashmap::DashMap;
 use stratosync_core::{
     backend::Backend,
     state::{RemoteOp, StateDb},
-    types::{Inode, SyncError},
+    types::{FileEntry, FileKind, Inode, RemoteMetadata, SyncError, SyncStatus},
 };
 use tokio::sync::Notify;
 use tokio::task::JoinSet;
@@ -28,8 +28,22 @@ use super::upload_queue::{UploadQueue, UploadTrigger};
 const MAX_PARALLEL: usize = 4;
 /// How far ahead to look for work that isn't blocked by earlier work.
 const WINDOW: usize = 200;
-/// Attempts before giving up; with the backoff below, about three hours.
+/// Attempts for errors that look permanent; about three hours.
 const MAX_ATTEMPTS: u32 = 24;
+
+/// Is it pointless to go on after this many failures?
+fn gives_up(e: &SyncError, failures: u32) -> bool {
+    match e {
+        // Being offline for a week must not lose anything.
+        e if e.is_retryable() => false,
+        // Usually an expired login, which gets fixed. About a week.
+        SyncError::PermissionDenied(_) => failures >= 1000,
+        // Something in there we don't know about, so it has to stay. Ask
+        // more than once: files deleted just before may still be listed.
+        SyncError::Fatal(m) if m.to_lowercase().contains("not empty") => failures >= 3,
+        _ => failures >= MAX_ATTEMPTS,
+    }
+}
 
 /// Seconds to wait after the n-th failure: 3, 6, 12, ... up to 10 minutes.
 pub fn backoff_secs(failures: u32) -> u64 {
@@ -41,6 +55,8 @@ pub struct RemoteOps {
     db:       Arc<StateDb>,
     backend:  Arc<dyn Backend>,
     changed:  Notify,
+    /// Held while a local rename is in progress; see `hold`.
+    gate:     tokio::sync::Mutex<()>,
     /// Cloud path of every upload running now.
     uploads:  DashMap<Inode, String>,
 }
@@ -57,7 +73,7 @@ impl Drop for UploadGuard {
 
 impl RemoteOps {
     pub fn new(mount_id: u32, db: Arc<StateDb>, backend: Arc<dyn Backend>) -> Arc<Self> {
-        Arc::new(Self { mount_id, db, backend, changed: Notify::new(), uploads: DashMap::new() })
+        Arc::new(Self { mount_id, db, backend, changed: Notify::new(), gate: Default::default(), uploads: DashMap::new() })
     }
 
     pub async fn push(&self, op: &str, path: &str, dest: Option<&str>) -> anyhow::Result<()> {
@@ -65,6 +81,9 @@ impl RemoteOps {
         self.changed.notify_one();
         Ok(())
     }
+
+    /// Keep recorded operations from starting until the guard is dropped.
+    pub async fn hold(&self) -> tokio::sync::MutexGuard<'_, ()> { self.gate.lock().await }
 
     pub fn is_uploading(&self, inode: Inode) -> bool { self.uploads.contains_key(&inode) }
 
@@ -100,6 +119,7 @@ impl RemoteOps {
         let mut running: HashMap<i64, RemoteOp> = HashMap::new();
         let mut tasks: JoinSet<i64> = JoinSet::new();
         loop {
+            let gate = self.gate.lock().await;
             let ops = match self.db.pending_remote_ops(self.mount_id, WINDOW).await {
                 Ok(ops) => ops,
                 Err(e) => { error!("reading pending cloud operations: {e}"); Vec::new() }
@@ -117,6 +137,7 @@ impl RemoteOps {
                 let (me, op, queue) = (Arc::clone(&self), op.clone(), Arc::clone(&queue));
                 tasks.spawn(async move { me.execute(&op, &queue).await; op.id });
             }
+            drop(gate);
             let due = async {
                 match next_due { Some(s) => tokio::time::sleep(Duration::from_secs(s)).await, None => std::future::pending().await }
             };
@@ -150,11 +171,15 @@ impl RemoteOps {
                 debug!(op = %op.op, path = %op.path, dest = ?op.dest, "cloud operation done");
                 self.finish(op).await
             }
-            Err(e) if failures >= MAX_ATTEMPTS => {
+            Err(e) if gives_up(&e, failures) => {
                 error!(op = %op.op, path = %op.path, "giving up after {failures} attempts: {e}");
                 super::notification::send("stratosync: change not applied in the cloud",
                     &format!("Could not {} '{}': {e}", op.op, op.path));
-                self.finish(op).await
+                // Show what is really there again.
+                match self.db.relist_parent(self.mount_id, &op.path).await {
+                    Ok(()) => self.finish(op).await,
+                    Err(e) => Err(e),
+                }
             }
             Err(e) => {
                 warn!(op = %op.op, path = %op.path, attempt = failures, "cloud operation failed, will retry: {e}");
@@ -174,19 +199,51 @@ impl RemoteOps {
             Err(SyncError::NotFound(m)) => m,
             other => return other,
         };
-        // An earlier attempt may have worked without us hearing back.
-        match self.backend.stat(dest).await {
-            Ok(_) => return Ok(()),
-            Err(SyncError::NotFound(_)) => {}
-            Err(e) => return Err(e),
+        // An earlier attempt may have worked without us hearing back. But the
+        // destination may also still be the file we are replacing.
+        let row = self.db.get_by_remote_path(self.mount_id, dest).await?;
+        let Some(row) = row else { return Ok(()) }; // moved on or deleted since
+        if row.kind == FileKind::Directory {
+            match self.backend.list(dest).await {
+                Ok(_) => return Ok(()),
+                Err(SyncError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
+        } else {
+            match self.backend.stat(dest).await {
+                Ok(there) if row.status == SyncStatus::Dirty => {
+                    // Its upload replaces whatever is there, on purpose.
+                    self.db.set_base_etag(self.mount_id, dest, there.etag.as_deref()).await?;
+                    return Ok(());
+                }
+                Ok(there) if same_content(&row, &there) => return Ok(()),
+                Ok(_) | Err(SyncError::NotFound(_)) => {}
+                Err(e) => return Err(e),
+            }
         }
         // The cloud may not list a fresh upload yet, so ask again first.
         if op.attempt < 2 { return Err(SyncError::NotFound(missing)); }
         // It never got there. Upload our copies under the new name instead.
         let lost = self.db.mark_dirty_at(self.mount_id, dest).await?;
         if !lost.is_empty() { info!(path = %dest, files = lost.len(), "original not in the cloud; uploading local copies"); }
+        else {
+            warn!(path = %dest, "renamed file is not in the cloud under either name");
+            self.db.relist_parent(self.mount_id, dest).await?;
+        }
         for inode in lost { queue.enqueue(UploadTrigger::Close { inode }).await; }
         Ok(())
+    }
+}
+
+fn same_content(row: &FileEntry, there: &RemoteMetadata) -> bool {
+    match (row.etag.as_deref(), there.etag.as_deref()) {
+        (Some(a), Some(b)) if a == b => true,
+        // The poller and rclone may use different kinds of checksum.
+        (Some(a), Some(b)) if a.len() != b.len() => {
+            let secs = |t: std::time::SystemTime| t.duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).ok();
+            row.size == there.size && secs(row.mtime) == secs(there.mtime)
+        }
+        _ => false,
     }
 }
 
@@ -201,7 +258,7 @@ mod tests {
     use std::time::SystemTime;
     use stratosync_core::{
         backend::mock::MockBackend, base_store::BaseStore, config::SyncConfig,
-        state::NewFileEntry, types::{FileKind, SyncStatus},
+        state::NewFileEntry,
     };
 
     struct Env { db: Arc<StateDb>, mock: MockBackend, ops: Arc<RemoteOps>, queue: Arc<UploadQueue>, mid: u32, root: Inode, _dir: tempfile::TempDir }
@@ -289,5 +346,43 @@ mod tests {
         e.ops.execute(&op, &e.queue).await;
         assert!(pending(&e).await.is_empty());
         assert_eq!(e.db.get_by_inode(inode).await.unwrap().unwrap().status, SyncStatus::Dirty);
+    }
+
+    /// "Not found" for the source while the destination holds the file being
+    /// replaced: the rename has not happened.
+    #[tokio::test]
+    async fn rename_does_not_take_the_old_destination_for_success() {
+        let e = env().await;
+        let mut r = row(e.mid, e.root, "doc", FileKind::File, SyncStatus::Cached);
+        r.etag = Some("mock-11".into());
+        r.size = 11;
+        let inode = e.db.insert_file(&r).await.unwrap();
+        e.mock.seed_file("doc", b"old");
+        e.ops.push("rename", "doc.tmp", Some("doc")).await.unwrap();
+        e.ops.execute(&pending(&e).await[0], &e.queue).await;
+        assert_eq!(pending(&e).await.len(), 1, "must be tried again");
+        let mut op = pending(&e).await.remove(0);
+        op.attempt = 2;
+        e.ops.execute(&op, &e.queue).await;
+        assert_eq!(e.db.get_by_inode(inode).await.unwrap().unwrap().status, SyncStatus::Dirty);
+    }
+
+    #[tokio::test]
+    async fn temporary_failures_never_expire() {
+        let e = env().await;
+        e.mock.fail_on("d");
+        e.ops.push("delete", "d", None).await.unwrap();
+        let mut op = pending(&e).await.remove(0);
+        op.attempt = 5000;
+        e.ops.execute(&op, &e.queue).await;
+        assert_eq!(pending(&e).await.len(), 1);
+    }
+
+    #[test]
+    fn a_folder_that_is_not_empty_is_given_up_quickly() {
+        let not_empty = SyncError::Fatal("Rmdir: directory not empty".into());
+        assert!(!gives_up(&not_empty, 2) && gives_up(&not_empty, 3));
+        assert!(!gives_up(&SyncError::Fatal("odd".into()), 3) && gives_up(&SyncError::Fatal("odd".into()), 24));
+        assert!(!gives_up(&SyncError::PermissionDenied("login expired".into()), 100));
     }
 }

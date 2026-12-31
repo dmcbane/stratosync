@@ -18,6 +18,9 @@ use stratosync_core::{
     state::{StateDb, VersionSource}, types::*, GlobSet, RemoteMetadata,
 };
 
+/// How long the cloud may take to list something we just uploaded.
+const JUST_CHANGED_SECS: i64 = 120;
+
 pub struct RemotePoller {
     mount_id:      u32,
     db:            Arc<StateDb>,
@@ -449,6 +452,11 @@ impl RemotePoller {
 
         let mut added = 0usize;
         let mut deleted = 0usize;
+        // Changes to paths our own work is still pending on are left out.
+        // Keeping the old token makes the cloud send them again next time.
+        let mut postponed = 0usize;
+        let ours = |path: &str| tombstones.iter()
+            .any(|t| path.strip_prefix(t.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')));
 
         for change in &changes {
             match change {
@@ -458,10 +466,8 @@ impl RemotePoller {
                         continue;
                     }
 
-                    // Skip tombstoned paths
-                    if tombstones.iter().any(|t| {
-                        meta.path == *t || meta.path.starts_with(&format!("{t}/"))
-                    }) {
+                    if ours(&meta.path) {
+                        postponed += 1;
                         continue;
                     }
 
@@ -534,37 +540,46 @@ impl RemotePoller {
                     added += 1;
                 }
                 RemoteChange::Deleted { path, item_id } => {
-                    // Try item_id first when available — handles the
-                    // renamed-then-deleted case where our cached
-                    // remote_path is stale. Fall through to the
-                    // path-based variant for backends that don't
-                    // expose IDs (or events from before milestone 1
-                    // landed an ID for this row).
-                    let result = match item_id.as_deref() {
-                        Some(id) => {
-                            let by_id = self.db
-                                .delete_remote_entry_by_item_id(self.mount_id, id)
-                                .await?;
-                            if by_id.is_some() {
-                                by_id
-                            } else {
-                                // No row with that ID — try path. Common
-                                // for pre-milestone-1 rows that have NULL
-                                // remote_item_id but a known path.
-                                self.db
-                                    .delete_remote_entry_by_path(self.mount_id, path)
-                                    .await?
+                    let Some(row) = self.db
+                        .find_deleted_remote(self.mount_id, path, item_id.as_deref()).await?
+                    else { continue };
+                    if ours(&row.path) {
+                        postponed += 1;
+                        continue;
+                    }
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs() as i64;
+                    let age = now - row.local_change_at;
+                    // We changed it ourselves, so this may be about the item
+                    // our version replaced. Ask what is there now. Not needed
+                    // once a poll has recorded our version's own id; asking
+                    // about each file would make bulk deletions very slow.
+                    if row.local_change_at > 0 && (!row.by_id || age < 600) {
+                        let there = if row.is_dir {
+                            self.backend.list(&row.path).await.map(|_| ())
+                        } else {
+                            self.backend.stat(&row.path).await.map(|_| ())
+                        };
+                        match there {
+                            Ok(()) => {
+                                self.db.clear_item_id(row.inode).await?;
+                                continue;
                             }
+                            Err(SyncError::NotFound(_)) => {
+                                // A fresh upload may just not be listed yet.
+                                if age < JUST_CHANGED_SECS {
+                                    postponed += 1;
+                                    continue;
+                                }
+                            }
+                            Err(e) => return Err(anyhow::anyhow!("checking deletion of {:?}: {e}", row.path)),
                         }
-                        None => self.db
-                            .delete_remote_entry_by_path(self.mount_id, path)
-                            .await?,
-                    };
-
-                    if let Some((inode, cache_path)) = result {
+                    }
+                    for (inode, path, cache_path) in self.db.remove_remote_tree(row.inode).await? {
                         info!(inode, path = %path, "remote deletion detected (delta)");
                         if let Some(cp) = cache_path {
-                            let _ = tokio::fs::remove_file(cp).await;
+                            if let Err(e) = tokio::fs::remove_file(&cp).await {
+                                if e.kind() != std::io::ErrorKind::NotFound { warn!(path = ?cp, "removing local copy: {e}"); }
+                            }
                         }
                         crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
                         deleted += 1;
@@ -573,8 +588,11 @@ impl RemotePoller {
             }
         }
 
-        // Store next token
-        self.db.set_change_token(self.mount_id, &next_token).await?;
+        if postponed == 0 {
+            self.db.set_change_token(self.mount_id, &next_token).await?;
+        } else {
+            debug!(mount_id = self.mount_id, postponed, "asking for these changes again later");
+        }
 
         // Clean up expired tombstones
         if let Ok(cleaned) = self.db.cleanup_expired_tombstones().await {
@@ -921,5 +939,124 @@ mod tests {
             "the item's row must be deleted via item_id match");
         assert!(db.get_by_remote_path(mid, "new-name.txt").await.unwrap().is_none(),
             "no stale row should remain at the new path either");
+    }
+
+    // ── Delta events against rows we changed ourselves ──────────────────
+
+    fn new_row(mid: u32, parent: Inode, path: &str, kind: FileKind, status: SyncStatus) -> NewFileEntry {
+        let local = status != SyncStatus::Remote;
+        NewFileEntry {
+            mount_id: mid, parent, name: path.rsplit('/').next().unwrap().into(), remote_path: path.into(),
+            kind, size: 1, mtime: SystemTime::UNIX_EPOCH, etag: Some("e".into()), status,
+            cache_path: local.then(|| format!("/nonexistent/{path}").into()), cache_size: local.then_some(1),
+        }
+    }
+
+    fn modified(path: &str, id: &str, is_dir: bool) -> RemoteChange {
+        RemoteChange::Modified { old_etag: None, meta: stratosync_core::types::RemoteMetadata {
+            path: path.into(), name: path.rsplit('/').next().unwrap().into(), size: 1,
+            mtime: SystemTime::UNIX_EPOCH, is_dir, etag: Some("e2".into()), checksum: None,
+            mime_type: None, item_id: Some(id.into()),
+        } }
+    }
+    fn deleted(path: &str, id: &str) -> RemoteChange {
+        RemoteChange::Deleted { path: path.into(), item_id: Some(id.into()) }
+    }
+
+    async fn delta_setup() -> (Arc<StateDb>, u32, MockBackend, RemotePoller) {
+        let (db, mid, backend, ignore) = setup(&[]).await;
+        backend.enable_delta();
+        db.set_change_token(mid, "t0").await.unwrap();
+        let p = poller(mid, Arc::clone(&db), backend.clone(), ignore);
+        (db, mid, backend, p)
+    }
+
+    /// Saving by rename replaces an item; the event for the old one must
+    /// not remove the new file at the same path, in either order.
+    #[tokio::test]
+    async fn delta_delete_of_a_replaced_item_keeps_the_new_file() {
+        for old_first in [true, false] {
+            let (db, mid, backend, p) = delta_setup().await;
+            db.insert_file(&new_row(mid, FUSE_ROOT_INODE, "doc", FileKind::File, SyncStatus::Cached)).await.unwrap();
+            backend.seed_file("doc", b"new");
+            let mut events = vec![deleted("doc", "old-id"), modified("doc", "new-id", false)];
+            if !old_first { events.reverse(); }
+            for e in events { backend.push_change(e); }
+            p.poll_once_delta().await.unwrap();
+            assert!(db.get_by_remote_path(mid, "doc").await.unwrap().is_some(), "old_first={old_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn delta_folder_deletion_removes_contents_but_keeps_unsaved_files() {
+        let (db, mid, backend, p) = delta_setup().await;
+        for (dir, status) in [("a", SyncStatus::Cached), ("b", SyncStatus::Dirty)] {
+            backend.push_change(modified(dir, dir, true));
+            p.poll_once_delta().await.unwrap();
+            let d = db.get_by_remote_path(mid, dir).await.unwrap().unwrap().inode;
+            db.insert_file(&new_row(mid, d, &format!("{dir}/f"), FileKind::File, status)).await.unwrap();
+            db.insert_file(&new_row(mid, d, &format!("{dir}/g"), FileKind::File, SyncStatus::Cached)).await.unwrap();
+            db.touch_local_change_at(mid, 0).await.unwrap();
+            backend.push_change(deleted(dir, dir));
+            p.poll_once_delta().await.expect("a deleted folder must not break polling");
+        }
+        let exists = |path: &'static str| { let db = Arc::clone(&db); async move { db.get_by_remote_path(mid, path).await.unwrap().is_some() } };
+        assert!(!exists("a").await && !exists("a/f").await && !exists("b/g").await);
+        assert!(exists("b").await && exists("b/f").await, "unsaved edit was dropped");
+    }
+
+    /// Skipping a change because our own work on that path is pending must
+    /// not lose it: ask for it again next time.
+    #[tokio::test]
+    async fn delta_token_waits_for_changes_skipped_over_pending_work() {
+        let (db, mid, backend, p) = delta_setup().await;
+        db.push_remote_op(mid, "rename", "x", Some("y")).await.unwrap();
+        backend.push_change(modified("y", "id", false));
+        backend.push_change(modified("other", "id2", false));
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
+        assert!(db.get_by_remote_path(mid, "other").await.unwrap().is_some(), "other changes still apply");
+        let op = db.pending_remote_ops(mid, 1).await.unwrap()[0].id;
+        db.complete_queue_job(op).await.unwrap();
+        backend.push_change(modified("y", "id", false));
+        p.poll_once_delta().await.unwrap();
+        assert_ne!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
+    }
+
+    #[tokio::test]
+    async fn delta_rename_onto_an_unsaved_file_keeps_the_edit() {
+        let (db, mid, backend, p) = delta_setup().await;
+        backend.push_change(modified("theirs", "z", false));
+        p.poll_once_delta().await.unwrap();
+        let mine = db.insert_file(&new_row(mid, FUSE_ROOT_INODE, "mine", FileKind::File, SyncStatus::Dirty)).await.unwrap();
+        backend.push_change(modified("mine", "z", false));
+        p.poll_once_delta().await.unwrap();
+        let e = db.get_by_remote_path(mid, "mine").await.unwrap().unwrap();
+        assert_eq!((e.inode, e.status), (mine, SyncStatus::Dirty));
+        assert!(db.get_by_remote_path(mid, "theirs").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn delta_folder_rename_moves_the_paths_inside() {
+        let (db, mid, backend, p) = delta_setup().await;
+        backend.push_change(modified("d", "d-id", true));
+        p.poll_once_delta().await.unwrap();
+        let d = db.get_by_remote_path(mid, "d").await.unwrap().unwrap().inode;
+        let f = db.insert_file(&new_row(mid, d, "d/f", FileKind::File, SyncStatus::Cached)).await.unwrap();
+        backend.push_change(modified("e", "d-id", true));
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(db.get_by_inode(f).await.unwrap().unwrap().remote_path, "e/f");
+    }
+
+    #[tokio::test]
+    async fn full_poll_folder_deletion_does_not_break_polling() {
+        let (db, mid, backend, ignore) = setup(&[]).await;
+        let d = db.insert_file(&new_row(mid, FUSE_ROOT_INODE, "d", FileKind::Directory, SyncStatus::Remote)).await.unwrap();
+        db.insert_file(&new_row(mid, d, "d/f", FileKind::File, SyncStatus::Dirty)).await.unwrap();
+        db.insert_file(&new_row(mid, d, "d/g", FileKind::File, SyncStatus::Cached)).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(1100)).await; // rows are "changed now"
+        poller(mid, Arc::clone(&db), backend, ignore).poll_once().await.expect("poll");
+        assert!(db.get_by_remote_path(mid, "d/g").await.unwrap().is_none());
+        assert!(db.get_by_remote_path(mid, "d/f").await.unwrap().is_some());
     }
 }

@@ -317,6 +317,7 @@ pub async fn handle_unlink(
     mount_id:  u32,
     db:        &Arc<StateDb>,
     ops:       &RemoteOps,
+    open:      &OpenTable,
     cache_dir: &Path,
 ) -> Result<(), libc::c_int> {
     let entry = db.get_by_parent_name(mount_id, parent, name).await
@@ -324,6 +325,10 @@ pub async fn handle_unlink(
         .ok_or(libc::ENOENT)?;
 
     if entry.kind == FileKind::Directory { return Err(libc::EISDIR); }
+
+    // An upload can't start between this check and the removal.
+    let _lock = open.lock(entry.inode).await;
+    let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("unlink"))?.ok_or(libc::ENOENT)?;
 
     // Record the cloud delete before forgetting the file.
     if maybe_in_cloud(db, &entry).await? {
@@ -417,6 +422,9 @@ pub async fn handle_rename(
     // Keep downloads and writes out while the local copy changes place.
     let _lock = open.lock(entry.inode).await;
     let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("rename"))?.ok_or(libc::ENOENT)?;
+
+    // The cloud rename must not start before the local one is complete.
+    let _hold = ops.hold().await;
 
     // If the cloud has (or is about to have) this file, rename it there;
     // that also replaces the destination. Otherwise the coming upload to

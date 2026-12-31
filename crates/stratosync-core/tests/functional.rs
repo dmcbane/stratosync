@@ -31,6 +31,12 @@ async fn fresh_db() -> (Arc<StateDb>, u32) {
     (db, mount_id)
 }
 
+/// What the poller does for a deletion event.
+async fn delete_remote(db: &StateDb, mid: u32, path: &str) -> Option<(Inode, Option<PathBuf>)> {
+    let row = db.find_deleted_remote(mid, path, None).await.unwrap()?;
+    db.remove_remote_tree(row.inode).await.unwrap().pop().map(|(inode, _, cache)| (inode, cache))
+}
+
 async fn setup() -> (Arc<StateDb>, u32, Inode) {
     let (db, mid) = fresh_db().await;
     let root = db.insert_root(&NewFileEntry {
@@ -1837,7 +1843,7 @@ async fn delta_apply_deletions_to_db() {
     let to_keep = insert_file(&db, mid, root, "keep.txt", "keep.txt", SyncStatus::Remote, None).await;
 
     // Delete via path (simulating delta deletion)
-    let result = db.delete_remote_entry_by_path(mid, "delete-me.txt").await.unwrap();
+    let result = delete_remote(&db, mid, "delete-me.txt").await;
     assert!(result.is_some());
     assert_eq!(result.unwrap().0, to_delete);
 
@@ -1854,7 +1860,7 @@ async fn delta_deletion_protects_dirty_files() {
     // File with local changes (dirty) should not be deleted by delta
     let dirty_inode = insert_file(&db, mid, root, "local-edit.txt", "local-edit.txt", SyncStatus::Dirty, None).await;
 
-    let result = db.delete_remote_entry_by_path(mid, "local-edit.txt").await.unwrap();
+    let result = delete_remote(&db, mid, "local-edit.txt").await;
     assert!(result.is_none(), "dirty file should be protected from delta deletion");
     assert!(db.get_by_inode(dirty_inode).await.unwrap().is_some());
 }
@@ -1940,7 +1946,7 @@ async fn delta_full_workflow() {
 
     for change in &changes {
         if let RemoteChange::Deleted { path, .. } = change {
-            db.delete_remote_entry_by_path(mid, path).await.unwrap();
+            delete_remote(&db, mid, path).await;
         }
     }
     db.set_change_token(mid, &next_token).await.unwrap();

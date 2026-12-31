@@ -541,6 +541,9 @@ async fn run_upload(
     let Some(_reserved) = ops.begin_upload(inode, &entry.remote_path).await? else {
         return Ok(Uploaded::Blocked);
     };
+    // Renames and deletes hold this lock too, so they see either no upload
+    // or a claimed one, and we never see a file halfway through a move.
+    let lock = open.lock(inode).await;
     let entry = match db.get_by_inode(inode).await? {
         Some(e) if e.remote_path == entry.remote_path => e,
         _ => return Ok(Uploaded::Blocked),
@@ -621,6 +624,7 @@ async fn run_upload(
         debug!(inode, status = ?entry.status, "nothing to upload");
         return Ok(Uploaded::Done);
     }
+    drop(lock);
 
     info!(inode, path = %entry.remote_path, "uploading");
     let size = tokio::fs::metadata(&cache_path).await.map_err(SyncError::Io)?.len();
@@ -885,19 +889,43 @@ mod tests {
     async fn run_upload_for_test(db: &Arc<StateDb>, mount_id: u32, inode: Inode)
         -> Result<Uploaded, SyncError>
     {
-        let dir = std::env::temp_dir()
-            .join(format!("stratosync-uq-test-{}-{inode}", std::process::id()));
-        let base_store = Arc::new(BaseStore::new(dir.join(".bases")).unwrap());
+        run_upload_with(db, mount_id, inode, &OpenTable::default()).await
+    }
+
+    async fn run_upload_with(db: &Arc<StateDb>, mount_id: u32, inode: Inode, open: &OpenTable)
+        -> Result<Uploaded, SyncError>
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let base_store = Arc::new(BaseStore::new(dir.path().join(".bases")).unwrap());
         let backend: Arc<dyn Backend> =
             Arc::new(stratosync_core::backend::mock::MockBackend::default());
         let (tx, _rx) = mpsc::channel(8);
-        let r = run_upload(
+        run_upload(
             inode, mount_id, db, &backend, &base_store,
             &Arc::new(SyncConfig::default()), 0, tx,
-            &RemoteOps::new(mount_id, Arc::clone(db), Arc::clone(&backend)), &OpenTable::default(),
-        ).await;
-        let _ = std::fs::remove_dir_all(&dir);
-        r
+            &RemoteOps::new(mount_id, Arc::clone(db), Arc::clone(&backend)), open,
+        ).await
+    }
+
+    /// A rename moves the local file and then updates the row. An upload
+    /// starting in between saw "local file missing" and dropped the edit.
+    #[tokio::test]
+    async fn upload_waits_for_a_rename_in_progress() {
+        let (db, mid, inode) = make_db_with_inode("/a", 1).await;
+        db.set_status(inode, SyncStatus::Dirty).await.unwrap(); // its cache file doesn't exist
+        let open = Arc::new(OpenTable::default());
+        let renaming = open.lock(inode).await;
+        let (db2, open2) = (Arc::clone(&db), Arc::clone(&open));
+        let upload = tokio::spawn(async move { run_upload_with(&db2, mid, inode, &open2).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(db.get_by_inode(inode).await.unwrap().unwrap().status, SyncStatus::Dirty);
+        let dir = tempfile::tempdir().unwrap();
+        let new = dir.path().join("b");
+        std::fs::write(&new, b"x").unwrap();
+        db.rename_entry(inode, stratosync_core::types::FUSE_ROOT_INODE, "b", "/b", Some(&new)).await.unwrap();
+        drop(renaming);
+        assert_eq!(upload.await.unwrap().unwrap(), Uploaded::Blocked, "must start over with the new name");
+        assert_eq!(db.get_by_inode(inode).await.unwrap().unwrap().status, SyncStatus::Dirty);
     }
 
     /// Live failure: three 1 GB gdrive videos sat `dirty` for five weeks

@@ -352,17 +352,12 @@ impl DeltaProvider for GoogleDriveDelta {
         // Phase 3: Convert raw changes to RemoteChange
         for change in raw_changes {
             if change.removed {
-                // File removed — we don't have the path easily from a removal.
-                // Store the file_id; the poller can look up the path from the DB.
-                // For now, we try to resolve the path from id_map if available.
-                if let Some((name, parents)) = id_map.get(&change.file_id) {
-                    if let Some(path) = self.resolve_path(&change.file_id, name, parents, &id_map) {
-                        changes.push(RemoteChange::Deleted {
-                            path,
-                            item_id: Some(change.file_id.clone()),
-                        });
-                    }
-                }
+                // A removal carries only the id. That is enough to find the
+                // row; the path is a fallback and may stay empty.
+                let path = id_map.get(&change.file_id)
+                    .and_then(|(name, parents)| self.resolve_path(&change.file_id, name, parents, &id_map))
+                    .unwrap_or_default();
+                changes.push(RemoteChange::Deleted { path, item_id: Some(change.file_id.clone()) });
                 continue;
             }
 
@@ -374,12 +369,8 @@ impl DeltaProvider for GoogleDriveDelta {
             if file.trashed {
                 // Trashed = deleted
                 let parents = file.parents.as_deref().unwrap_or(&[]);
-                if let Some(path) = self.resolve_path(&file.id, &file.name, parents, &id_map) {
-                    changes.push(RemoteChange::Deleted {
-                        path,
-                        item_id: Some(file.id.clone()),
-                    });
-                }
+                let path = self.resolve_path(&file.id, &file.name, parents, &id_map).unwrap_or_default();
+                changes.push(RemoteChange::Deleted { path, item_id: Some(file.id.clone()) });
                 continue;
             }
 
@@ -778,12 +769,8 @@ impl DeltaProvider for OneDriveDelta {
             for item in page.value {
                 // Deleted items
                 if item.deleted.is_some() {
-                    if let Some(path) = self.resolve_item_path(&item) {
-                        changes.push(RemoteChange::Deleted {
-                            path,
-                            item_id: Some(item.id.clone()),
-                        });
-                    }
+                    let path = self.resolve_item_path(&item).unwrap_or_default();
+                    changes.push(RemoteChange::Deleted { path, item_id: Some(item.id.clone()) });
                     continue;
                 }
 

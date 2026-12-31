@@ -6,14 +6,14 @@ All notable changes to this project will be documented in this file.
 
 ## [0.13.0-beta.23] - 2026-12-31
 
-Transfers of many or large files are now reliable. A new end-to-end test
-suite (`tests/transfer-lab`) reproduces the failures below.
+Many fixes for transfers of many or large files. A new end-to-end test suite
+(`tests/transfer-lab`) reproduces them against a simulated cloud.
 
 ### Fixed
 - **The whole service could be killed during large jobs.** Every delete,
-  range read and listing started its own rclone with no upper limit; a real
-  case reached 107 processes, hit the service's memory limit and was killed.
-  The number of simultaneous processes is now capped.
+  range read and listing started its own rclone with no upper limit. This is
+  the likely cause of a real case where 107 processes were killed for memory
+  pressure. The number of simultaneous processes is now capped.
 - **Drives stayed gone after a crash** ("File exists"). The daemon now
   detaches a mount left behind by a killed process and keeps retrying a
   mount that fails.
@@ -33,6 +33,13 @@ suite (`tests/transfer-lab`) reproduces the failures below.
 - **Editing a file that wasn't downloaded** failed or lost its other content.
 - **A change made in the cloud during a local edit** was silently
   overwritten. It is now detected as a conflict.
+- **Deleting a folder elsewhere stopped cloud polling** for the whole mount if
+  the folder had contents here ("FOREIGN KEY constraint failed").
+- **Unsaved local edits could be dropped** when another device renamed a file
+  to the same name or deleted the folder.
+- **Files in a folder renamed elsewhere** kept their old location.
+- **Changes from other devices could be missed** if they arrived while a
+  local rename or delete of the same path was waiting.
 - **Files could vanish** when a folder was opened during a cloud poll.
 - **The cache removed files that were open**, breaking reads.
 - **Resolving one conflict blocked all other files.**

@@ -8,7 +8,7 @@ real account. Needs /dev/fuse, fusermount3 and rclone.
 
   lab.py --daemon target/release/stratosyncd [-j 6] [scenario ...]
 """
-import argparse, concurrent.futures as cf, hashlib, json, os, shutil, signal
+import argparse, concurrent.futures as cf, hashlib, json, os, random, shutil, signal
 import sqlite3, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
@@ -329,6 +329,51 @@ def cloud_change_during_local_edit(lab):
     kept = {sha(p.read_bytes()) for p in lab.remote.rglob("*") if p.is_file()}
     check(sha(theirs) in kept, "their version was silently overwritten")
     check(sha(mine) in kept, "our version was lost")
+
+
+@scenario
+def safe_save_many(lab):
+    """Write a temp file, fsync, rename it over the real one, many times."""
+    lab.start(); last = {}
+    def saver(k):
+        r = random.Random(k)
+        for i in range(60):
+            name = f"doc{k}-{i % 6}"; d = blob((k, i), 20000 + i); tmp = lab.mnt / f".{name}.{i}.new"
+            with open(tmp, "wb") as f: f.write(d); f.flush(); os.fsync(f.fileno())
+            time.sleep(r.random() * 0.06); os.rename(tmp, lab.mnt / name); last[name] = d
+    with cf.ThreadPoolExecutor(4) as ex: list(ex.map(saver, range(4)))
+    for n, d in last.items(): lab.expect_remote(n, d, 90)
+    lab.settle(); time.sleep(3)
+    for n, d in last.items():
+        check(lab.remote_is(n, d), f"{n} changed back in the cloud")
+        check((lab.mnt / n).read_bytes() == d, f"{n} reads back wrong")
+    extra = {p.name for p in lab.remote.iterdir()} - set(last)
+    check(not extra, f"leftovers in the cloud: {sorted(extra)[:5]}")
+
+
+@scenario
+def unlink_after_fsync(lab):
+    """Temp files written, fsynced and deleted must not come back."""
+    lab.start(); rnd = random.Random(2)
+    for i in range(80):
+        p = lab.mnt / f"t{i}"
+        with open(p, "wb") as f: f.write(blob(i, 5000)); f.flush(); os.fsync(f.fileno())
+        time.sleep(rnd.random() * 0.06); p.unlink()
+    time.sleep(6)
+    check(not os.listdir(lab.remote), f"came back in the cloud: {os.listdir(lab.remote)[:5]}")
+    check(not os.listdir(lab.mnt), f"came back in the mount: {os.listdir(lab.mnt)[:5]}")
+
+
+@scenario
+def rename_over_existing_with_lagging_cloud(lab):
+    """The cloud can't find the new file yet when it is renamed over the old
+    one: the old content must not be mistaken for the result."""
+    lab.seed("doc", b"old"); d = blob("new", MB); lab.start(); os.listdir(lab.mnt)
+    (lab.mnt / "doc.tmp").write_bytes(d); lab.expect_remote("doc.tmp", d); lab.settle()
+    lab.fail("moveto", 1, 3, "", "object not found")
+    os.rename(lab.mnt / "doc.tmp", lab.mnt / "doc")
+    lab.expect_remote("doc", d, 40); lab.settle()
+    check((lab.mnt / "doc").read_bytes() == d, "mount shows the old content")
 
 
 @scenario

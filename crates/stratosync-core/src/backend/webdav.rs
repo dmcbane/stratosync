@@ -44,6 +44,17 @@ impl WebDavBackend {
     }
 }
 
+fn http_error(status: u16, msg: String) -> SyncError {
+    match status {
+        401 | 403             => SyncError::PermissionDenied(msg),
+        404                   => SyncError::NotFound(msg),
+        408 | 423 | 429       => SyncError::Transient(msg),
+        507                   => SyncError::QuotaExceeded,
+        s if s >= 500         => SyncError::Transient(msg),
+        _                     => SyncError::Fatal(msg),
+    }
+}
+
 #[async_trait]
 impl Backend for WebDavBackend {
     async fn stat(&self, path: &str) -> Result<RemoteMetadata, SyncError> {
@@ -61,7 +72,7 @@ impl Backend for WebDavBackend {
             return Err(SyncError::NotFound(path.to_owned()));
         }
         if !resp.status().is_success() && resp.status().as_u16() != 207 {
-            return Err(SyncError::Fatal(format!("PROPFIND {}: {}", path, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("PROPFIND {}: {}", path, resp.status())));
         }
 
         let body = resp.text().await.map_err(|e| SyncError::Network(e.to_string()))?;
@@ -80,7 +91,7 @@ impl Backend for WebDavBackend {
             .map_err(|e| SyncError::Network(e.to_string()))?;
 
         if !resp.status().is_success() && resp.status().as_u16() != 207 {
-            return Err(SyncError::Fatal(format!("PROPFIND {}: {}", path, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("PROPFIND {}: {}", path, resp.status())));
         }
 
         let body = resp.text().await.map_err(|e| SyncError::Network(e.to_string()))?;
@@ -103,7 +114,7 @@ impl Backend for WebDavBackend {
             return Err(SyncError::NotFound(remote.to_owned()));
         }
         if !resp.status().is_success() {
-            return Err(SyncError::Fatal(format!("GET {}: {}", remote, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("GET {}: {}", remote, resp.status())));
         }
 
         let bytes = resp.bytes().await.map_err(|e| SyncError::Network(e.to_string()))?;
@@ -132,7 +143,7 @@ impl Backend for WebDavBackend {
         }
         // 206 Partial Content or 200 OK (server might ignore range)
         if !resp.status().is_success() {
-            return Err(SyncError::Fatal(format!("GET range {}: {}", remote, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("GET range {}: {}", remote, resp.status())));
         }
 
         let bytes = resp.bytes().await.map_err(|e| SyncError::Network(e.to_string()))?;
@@ -154,7 +165,7 @@ impl Backend for WebDavBackend {
             .map_err(|e| SyncError::Network(e.to_string()))?;
 
         if !resp.status().is_success() {
-            return Err(SyncError::Fatal(format!("PUT {}: {}", remote, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("PUT {}: {}", remote, resp.status())));
         }
 
         // Return metadata — stat the file after upload for accurate info
@@ -192,7 +203,7 @@ impl Backend for WebDavBackend {
 
         // 201 Created or 405 Already Exists are both OK
         if !resp.status().is_success() && resp.status().as_u16() != 405 {
-            return Err(SyncError::Fatal(format!("MKCOL {}: {}", path, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("MKCOL {}: {}", path, resp.status())));
         }
         Ok(())
     }
@@ -206,12 +217,16 @@ impl Backend for WebDavBackend {
 
         if resp.status() == 404 { return Ok(()); }
         if !resp.status().is_success() {
-            return Err(SyncError::Fatal(format!("DELETE {}: {}", path, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("DELETE {}: {}", path, resp.status())));
         }
         Ok(())
     }
 
     async fn rmdir(&self, path: &str) -> Result<(), SyncError> {
+        // DELETE on a folder takes everything in it along.
+        if !self.list(path).await?.is_empty() {
+            return Err(SyncError::Fatal(format!("{path}: directory not empty")));
+        }
         self.delete(path).await
     }
 
@@ -227,7 +242,7 @@ impl Backend for WebDavBackend {
             .map_err(|e| SyncError::Network(e.to_string()))?;
 
         if !resp.status().is_success() {
-            return Err(SyncError::Fatal(format!("MOVE {} -> {}: {}", from, to, resp.status())));
+            return Err(http_error(resp.status().as_u16(), format!("MOVE {} -> {}: {}", from, to, resp.status())));
         }
         Ok(())
     }

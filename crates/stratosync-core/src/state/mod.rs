@@ -637,6 +637,25 @@ impl StateDb {
         Ok(())
     }
 
+    /// Set the time of our last change on every row (for tests).
+    #[doc(hidden)]
+    pub async fn touch_local_change_at(&self, mount_id: u32, at: i64) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("UPDATE file_index SET local_change_at=?2 WHERE mount_id=?1", params![mount_id, at])?;
+        Ok(())
+    }
+
+    /// List the folder containing this path again when it is next opened.
+    pub async fn relist_parent(&self, mount_id: u32, path: &str) -> Result<()> {
+        let parent = path.rsplit_once('/').map_or("/", |(dir, _)| dir);
+        let conn = self.conn.lock().await;
+        conn.execute(
+            "UPDATE file_index SET dir_listed=NULL WHERE mount_id=?1 AND kind='dir' AND remote_path=?2",
+            params![mount_id, parent],
+        )?;
+        Ok(())
+    }
+
     /// Record that we just changed something at this path in the cloud.
     pub async fn touch_local_change(&self, mount_id: u32, path: &str) -> Result<()> {
         let conn = self.conn.lock().await;
@@ -1236,14 +1255,40 @@ impl StateDb {
 
         if let Some((inode, current_path)) = existing_inode_by_id {
             if current_path != remote_path {
-                // Rename: the row's new path may collide with another
-                // row (e.g. a `mv old new` where `new` previously held
-                // a different item). Drop the colliding row first so
-                // the UPDATE doesn't violate UNIQUE(mount_id, remote_path).
+                // Someone renamed it onto a path where we have unsaved
+                // changes. Those keep the path, and their upload will find
+                // the conflict. Forget the old name unless it is unsaved too.
+                let unsaved = |path: &str| conn.query_row(
+                    "SELECT inode FROM file_index WHERE mount_id=?1 AND remote_path=?2
+                       AND status IN ('dirty','uploading','conflict')",
+                    params![mount_id, path], |r| r.get::<_, i64>(0).map(|i| i as u64),
+                ).optional();
+                if unsaved(&current_path)?.is_some() { return Ok(inode); }
+                if let Some(ours) = unsaved(remote_path)? {
+                    conn.execute(
+                        "DELETE FROM file_index WHERE inode=?1
+                           AND NOT EXISTS (SELECT 1 FROM file_index c WHERE c.parent_inode=?1)",
+                        params![inode as i64],
+                    )?;
+                    return Ok(ours);
+                }
+                // The new path may be taken by the item this one replaced.
+                // A folder there may still have rows inside: adopt them.
+                conn.execute(
+                    "UPDATE file_index SET parent_inode=?3 WHERE parent_inode=
+                       (SELECT inode FROM file_index WHERE mount_id=?1 AND remote_path=?2 AND inode != ?3)",
+                    params![mount_id, remote_path, inode as i64],
+                )?;
                 conn.execute(
                     "DELETE FROM file_index
                      WHERE mount_id = ?1 AND remote_path = ?2 AND inode != ?3",
                     params![mount_id, remote_path, inode as i64],
+                )?;
+                // The cloud reports a renamed folder, not what is inside.
+                conn.execute(
+                    "UPDATE OR IGNORE file_index SET remote_path = ?3 || substr(remote_path, length(?2)+1)
+                     WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'",
+                    params![mount_id, current_path, remote_path],
                 )?;
             }
             conn.execute(
@@ -1288,8 +1333,8 @@ impl StateDb {
                mtime = CASE WHEN status IN ('dirty','uploading','conflict') THEN mtime ELSE excluded.mtime END,
                etag  = CASE WHEN status IN ('dirty','uploading','conflict') THEN etag  ELSE excluded.etag  END,
                poll_generation = excluded.poll_generation,
-               remote_item_id  = COALESCE(file_index.remote_item_id,
-                                          excluded.remote_item_id), status = CASE
+               remote_item_id  = COALESCE(excluded.remote_item_id,
+                                          file_index.remote_item_id), status = CASE
                  WHEN status IN ('dirty','uploading','conflict','hydrating') THEN status
                  WHEN status = 'cached' AND (etag IS excluded.etag
                       OR (size = excluded.size AND mtime = excluded.mtime
@@ -1478,6 +1523,63 @@ pub struct MountHealth {
     pub consecutive_upload_failures:    u32,
     pub last_upload_error:              Option<String>,
     pub last_upload_failure_unix:       Option<i64>,
+}
+
+/// The two steps the poller takes for a deletion event, for tests.
+#[cfg(test)]
+impl StateDb {
+    async fn delete_remote(&self, mount: u32, path: &str, id: Option<&str>) -> Result<Option<(Inode, Option<PathBuf>)>> {
+        let Some(row) = self.find_deleted_remote(mount, path, id).await? else { return Ok(None) };
+        Ok(self.remove_remote_tree(row.inode).await?.pop().map(|(i, _, c)| (i, c)))
+    }
+    async fn delete_remote_entry_by_path(&self, mount: u32, path: &str) -> Result<Option<(Inode, Option<PathBuf>)>> {
+        self.delete_remote(mount, path, None).await
+    }
+    async fn delete_remote_entry_by_item_id(&self, mount: u32, id: &str) -> Result<Option<(Inode, Option<PathBuf>)>> {
+        self.delete_remote(mount, "", Some(id)).await
+    }
+}
+
+/// Inode, cloud path and local copy of a row that was removed.
+pub type RemovedRow = (Inode, String, Option<PathBuf>);
+
+pub struct DeletedRemote {
+    pub inode:           Inode,
+    pub path:            String,
+    pub is_dir:          bool,
+    pub local_change_at: i64,
+    /// Found by its item id, not just by path.
+    pub by_id:           bool,
+}
+
+struct TreeRow { inode: Inode, parent: Inode, path: String, cache: Option<PathBuf>, keep: bool }
+
+fn tree_row(r: &rusqlite::Row) -> rusqlite::Result<TreeRow> {
+    Ok(TreeRow {
+        inode: r.get::<_, i64>(0)? as u64, parent: r.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64,
+        path: r.get(2)?, cache: r.get::<_, Option<String>>(3)?.map(PathBuf::from), keep: r.get(4)?,
+    })
+}
+
+/// Delete all rows not marked `keep`, except folders that contain a kept
+/// one: rows refer to their parent, so removing it first is an error.
+fn delete_unless_needed(conn: &mut Connection, rows: Vec<TreeRow>) -> Result<Vec<RemovedRow>> {
+    let parent: std::collections::HashMap<Inode, Inode> = rows.iter().map(|r| (r.inode, r.parent)).collect();
+    let mut needed = std::collections::HashSet::new();
+    for r in rows.iter().filter(|r| r.keep) {
+        let mut at = Some(r.inode);
+        while let Some(i) = at.filter(|i| needed.insert(*i)) { at = parent.get(&i).copied(); }
+    }
+    let tx = conn.transaction()?;
+    tx.execute_batch("PRAGMA defer_foreign_keys = ON")?;
+    let mut gone = Vec::new();
+    for r in rows {
+        if needed.contains(&r.inode) { continue; }
+        tx.execute("DELETE FROM file_index WHERE inode=?1", params![r.inode as i64])?;
+        gone.push((r.inode, r.path, r.cache));
+    }
+    tx.commit()?;
+    Ok(gone)
 }
 
 /// A folder creation, delete or rename not yet carried out in the cloud.
@@ -3014,34 +3116,22 @@ impl StateDb {
         listing_started: i64,
     ) -> Result<Vec<(Inode, String, Option<PathBuf>)>> {
         let ops = self.pending_remote_ops(mount_id, usize::MAX >> 1).await?;
-        let conn = self.conn.lock().await;
-        // Find stale entries
-        let mut stmt = conn.prepare(
-            "SELECT inode, remote_path, cache_path FROM file_index
-             WHERE mount_id = ?1
-               AND poll_generation < ?2
-               AND status NOT IN ('dirty', 'uploading', 'conflict', 'hydrating')
-               AND inode != ?3
-               AND local_change_at < ?4",
-        )?;
-        let stale: Vec<(Inode, String, Option<PathBuf>)> = stmt.query_map(
-            params![mount_id, generation as i64, FUSE_ROOT_INODE as i64, listing_started],
-            |r| Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, String>(1)?,
-                r.get::<_, Option<String>>(2)?.map(PathBuf::from),
-            )),
-        )?.collect::<rusqlite::Result<Vec<_>>>()?
-            .into_iter().filter(|(_, path, _)| !ops.iter().any(|o| o.touches(path))).collect();
-
-        // Delete them
-        for &(inode, _, _) in &stale {
-            conn.execute(
-                "DELETE FROM file_index WHERE inode = ?1",
-                params![inode as i64],
+        let mut conn = self.conn.lock().await;
+        let rows = {
+            let mut stmt = conn.prepare(
+                "SELECT inode, parent_inode, remote_path, cache_path,
+                        NOT (poll_generation < ?2
+                             AND status NOT IN ('dirty','uploading','conflict','hydrating')
+                             AND inode != ?3 AND local_change_at < ?4)
+                 FROM file_index WHERE mount_id = ?1",
             )?;
-        }
-        Ok(stale)
+            let mut rows = stmt.query_map(
+                params![mount_id, generation as i64, FUSE_ROOT_INODE as i64, listing_started], tree_row,
+            )?.collect::<rusqlite::Result<Vec<_>>>()?;
+            for r in &mut rows { r.keep = r.keep || ops.iter().any(|o| o.touches(&r.path)); }
+            rows
+        };
+        delete_unless_needed(&mut conn, rows)
     }
 
     pub async fn get_poll_generation(&self, mount_id: u32) -> Result<u64> {
@@ -3294,68 +3384,53 @@ impl StateDb {
         Ok(now_unreferenced)
     }
 
-    /// Delete a single file_index entry by remote path.
-    /// Preserves dirty/uploading entries (local changes not yet synced).
-    /// Returns the (inode, cache_path) of the deleted entry for cache cleanup,
-    /// or `None` if the entry didn't exist or was protected.
-    pub async fn delete_remote_entry_by_path(
-        &self,
-        mount_id: u32,
-        remote_path: &str,
-    ) -> Result<Option<(Inode, Option<PathBuf>)>> {
+    /// The row a remote deletion refers to. The item id is authoritative; a
+    /// path only counts if the row there has no id of its own, since
+    /// otherwise a different item has taken that path.
+    pub async fn find_deleted_remote(
+        &self, mount_id: u32, path: &str, item_id: Option<&str>,
+    ) -> Result<Option<DeletedRemote>> {
         let conn = self.conn.lock().await;
-        let row: Option<(Inode, Option<PathBuf>)> = conn.query_row(
-            "SELECT inode, cache_path FROM file_index
-             WHERE mount_id = ?1 AND remote_path = ?2
-               AND status NOT IN ('dirty', 'uploading', 'conflict')",
-            params![mount_id, remote_path],
-            |r| Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-            )),
-        ).optional()?;
-
-        if let Some((inode, _)) = &row {
-            conn.execute(
-                "DELETE FROM file_index WHERE inode = ?1",
-                params![*inode as i64],
-            )?;
+        let row = |r: &rusqlite::Row| Ok(DeletedRemote {
+            inode: r.get::<_, i64>(0)? as u64, path: r.get(1)?,
+            is_dir: r.get::<_, String>(2)? == FileKind::Directory.as_str(), local_change_at: r.get(3)?, by_id: false,
+        });
+        if let Some(id) = item_id {
+            let by_id = conn.query_row(
+                "SELECT inode, remote_path, kind, local_change_at FROM file_index
+                 WHERE mount_id=?1 AND remote_item_id=?2", params![mount_id, id], row).optional()?;
+            if let Some(row) = by_id { return Ok(Some(DeletedRemote { by_id: true, ..row })); }
         }
-
-        Ok(row)
+        Ok(conn.query_row(
+            "SELECT inode, remote_path, kind, local_change_at FROM file_index
+             WHERE mount_id=?1 AND remote_path=?2 AND inode != ?4
+               AND (remote_item_id IS NULL OR ?3)",
+            params![mount_id, path, item_id.is_none(), FUSE_ROOT_INODE as i64], row).optional()?)
     }
 
-    /// Delete a row matching `(mount_id, remote_item_id)`. Same
-    /// dirty/uploading protection as the path-based variant. The
-    /// poller calls this first when handling a `RemoteChange::Deleted`
-    /// with a known `item_id`, so a delete event for a row whose
-    /// `remote_path` we have stale (renamed-then-deleted) still finds
-    /// the right row to drop.
-    pub async fn delete_remote_entry_by_item_id(
-        &self,
-        mount_id: u32,
-        item_id:  &str,
-    ) -> Result<Option<(Inode, Option<PathBuf>)>> {
+    /// The row's item id belongs to something that no longer exists.
+    pub async fn clear_item_id(&self, inode: Inode) -> Result<()> {
         let conn = self.conn.lock().await;
-        let row: Option<(Inode, Option<PathBuf>)> = conn.query_row(
-            "SELECT inode, cache_path FROM file_index
-             WHERE mount_id = ?1 AND remote_item_id = ?2
-               AND status NOT IN ('dirty', 'uploading', 'conflict')",
-            params![mount_id, item_id],
-            |r| Ok((
-                r.get::<_, i64>(0)? as u64,
-                r.get::<_, Option<String>>(1)?.map(PathBuf::from),
-            )),
-        ).optional()?;
+        conn.execute("UPDATE file_index SET remote_item_id=NULL WHERE inode=?1", params![inode as i64])?;
+        Ok(())
+    }
 
-        if let Some((inode, _)) = &row {
-            conn.execute(
-                "DELETE FROM file_index WHERE inode = ?1",
-                params![*inode as i64],
+    /// Remove a row that is gone in the cloud, and everything inside it.
+    /// Files with unsaved local changes stay, with the folders they are in.
+    pub async fn remove_remote_tree(&self, inode: Inode) -> Result<Vec<RemovedRow>> {
+        let mut conn = self.conn.lock().await;
+        let rows = {
+            let mut stmt = conn.prepare(
+                "WITH RECURSIVE sub(inode) AS (
+                     SELECT ?1 UNION SELECT f.inode FROM file_index f JOIN sub ON f.parent_inode = sub.inode)
+                 SELECT f.inode, f.parent_inode, f.remote_path, f.cache_path,
+                        f.status IN ('dirty','uploading','conflict')
+                 FROM sub JOIN file_index f ON f.inode = sub.inode",
             )?;
-        }
-
-        Ok(row)
+            let rows = stmt.query_map(params![inode as i64], tree_row)?.collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        delete_unless_needed(&mut conn, rows)
     }
 
     /// Delete all file_index and related entries for a mount.

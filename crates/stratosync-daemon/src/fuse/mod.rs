@@ -1190,7 +1190,7 @@ impl Filesystem for StratoFs {
             Arc::clone(&self.db), Arc::clone(&self.ops),
             self.mount_id, self.cache_dir.clone(),
         );
-        match self.rt.block_on(write_ops::handle_unlink(parent, &name_str, mid, &db, &ops, &cache_dir)) {
+        match self.rt.block_on(write_ops::handle_unlink(parent, &name_str, mid, &db, &ops, &self.hydrator.open, &cache_dir)) {
             Ok(()) => { self.invalidate_dir_cache(parent); reply.ok(); }
             Err(e) => reply.error(e),
         }
