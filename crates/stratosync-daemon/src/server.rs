@@ -21,12 +21,17 @@ use crate::state::DaemonState;
 
 pub async fn serve(socket_path: PathBuf, state: Arc<DaemonState>) -> Result<()> {
     // Remove any stale socket left by a prior crash — bind will fail otherwise.
-    let _ = tokio::fs::remove_file(&socket_path).await;
+    match tokio::fs::remove_file(&socket_path).await {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound =>
+            return Err(e).with_context(|| format!("remove old {}", socket_path.display())),
+        _ => {}
+    }
 
     // Ensure parent exists (e.g. /run/user/$UID already exists on systemd
     // but $XDG_RUNTIME_DIR may point elsewhere).
     if let Some(parent) = socket_path.parent() {
-        let _ = tokio::fs::create_dir_all(parent).await;
+        tokio::fs::create_dir_all(parent).await
+            .with_context(|| format!("create {}", parent.display()))?;
     }
 
     let listener = UnixListener::bind(&socket_path)

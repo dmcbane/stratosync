@@ -171,37 +171,18 @@ fn prune_empty_dirs(cache_root: &Path, cleared: &[PathBuf]) {
 fn wipe_cache_dir(cache_dir: &Path) -> Result<u64> {
     if !cache_dir.exists() { return Ok(0); }
     let mut bytes = 0u64;
-    for entry in walkdir(cache_dir) {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                bytes += meta.len();
-                let _ = std::fs::remove_file(entry.path());
-            }
+    let mut dirs = vec![cache_dir.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+            let entry = entry.with_context(|| format!("read {}", dir.display()))?;
+            // Of the entry itself: a link must not lead us out of the cache.
+            let meta = entry.metadata().with_context(|| format!("stat {}", entry.path().display()))?;
+            if meta.is_dir() { dirs.push(entry.path()); continue; }
+            std::fs::remove_file(entry.path()).with_context(|| format!("unlink {}", entry.path().display()))?;
+            bytes += meta.len();
         }
     }
     Ok(bytes)
-}
-
-fn walkdir(root: &Path) -> Vec<DirEntry> {
-    let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        let Ok(rd) = std::fs::read_dir(&d) else { continue };
-        for entry in rd.flatten() {
-            let p = entry.path();
-            if p.is_dir() {
-                stack.push(p.clone());
-            }
-            out.push(DirEntry { path: p });
-        }
-    }
-    out
-}
-
-struct DirEntry { path: PathBuf }
-impl DirEntry {
-    fn metadata(&self) -> std::io::Result<std::fs::Metadata> { std::fs::metadata(&self.path) }
-    fn path(&self) -> &Path { &self.path }
 }
 
 /// Probe the daemon's IPC socket to decide whether the daemon is up.

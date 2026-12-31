@@ -273,19 +273,19 @@ impl Backend for WebDavBackend {
 
 /// Parse a single-resource PROPFIND response (Depth: 0).
 fn parse_propfind_single(path: &str, xml: &str) -> Result<RemoteMetadata, SyncError> {
+    if count_responses(xml) == 0 {
+        return Err(SyncError::Fatal(format!("PROPFIND {path}: unrecognised answer")));
+    }
     let name = Path::new(path).file_name()
         .and_then(|n| n.to_str())
         .unwrap_or(path).to_owned();
 
     let is_dir = xml.contains("<D:collection") || xml.contains("<d:collection")
         || xml.contains("DAV:collection");
-    let size = extract_xml_value(xml, "getcontentlength")
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
+    let size = parse_length(path, xml)?;
     let etag = extract_xml_value(xml, "getetag");
     let mtime = extract_xml_value(xml, "getlastmodified")
-        .and_then(|s| parse_http_date(&s))
-        .unwrap_or(SystemTime::UNIX_EPOCH);
+        .map_or(SystemTime::UNIX_EPOCH, |s| http_date(path, &s));
 
     Ok(RemoteMetadata {
         path: path.to_owned(),
@@ -352,7 +352,8 @@ fn parse_propfind_list(parent_path: &str, own_path: &str, xml: &str) -> Result<V
         let chunk = chunk.split(&end_tag).next().unwrap_or(chunk);
 
         // Extract href to get the path
-        let href = extract_xml_value(chunk, "href").unwrap_or_default();
+        let href = extract_xml_value(chunk, "href")
+            .ok_or_else(|| SyncError::Fatal(format!("PROPFIND {parent_path}: entry without an address")))?;
         let href_decoded = href_path(&href);
         // The folder itself is listed too. Compare the whole path: a child
         // may have the same name.
@@ -364,13 +365,10 @@ fn parse_propfind_list(parent_path: &str, own_path: &str, xml: &str) -> Result<V
 
         let is_dir = chunk.contains("<D:collection") || chunk.contains("<d:collection")
             || chunk.contains("DAV:collection");
-        let size = extract_xml_value(chunk, "getcontentlength")
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
+        let size = parse_length(&href_decoded, chunk)?;
         let etag = extract_xml_value(chunk, "getetag");
         let mtime = extract_xml_value(chunk, "getlastmodified")
-            .and_then(|s| parse_http_date(&s))
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+            .map_or(SystemTime::UNIX_EPOCH, |s| http_date(&href_decoded, &s));
 
         let full_path = if parent_path.ends_with('/') {
             format!("{parent_path}{name}")
@@ -392,6 +390,19 @@ fn parse_propfind_list(parent_path: &str, own_path: &str, xml: &str) -> Result<V
     }
 
     Ok(entries)
+}
+
+/// Size of a file. Folders have none.
+fn parse_length(path: &str, xml: &str) -> Result<u64, SyncError> {
+    extract_xml_value(xml, "getcontentlength").map_or(Ok(0), |s| s.parse()
+        .map_err(|e| SyncError::Fatal(format!("PROPFIND {path}: bad size {s:?}: {e}"))))
+}
+
+fn http_date(path: &str, s: &str) -> SystemTime {
+    parse_http_date(s).unwrap_or_else(|| {
+        tracing::warn!(path, "unreadable modification time {s:?}");
+        SystemTime::UNIX_EPOCH
+    })
 }
 
 /// Extract the text content of an XML element (case-insensitive tag match).

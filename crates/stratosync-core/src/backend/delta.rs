@@ -32,9 +32,8 @@ pub(crate) trait DeltaProvider: Send + Sync {
 
 // ── Google Drive delta provider ──────────────────────────────────────────────
 
-const GDRIVE_CHANGES_URL: &str = "https://www.googleapis.com/drive/v3/changes";
-const GDRIVE_START_TOKEN_URL: &str = "https://www.googleapis.com/drive/v3/changes/startPageToken";
-const GDRIVE_FILES_URL: &str = "https://www.googleapis.com/drive/v3/files";
+const GDRIVE_API: &str = "https://www.googleapis.com/drive/v3";
+const GOOGLE_FOLDER: &str = "application/vnd.google-apps.folder";
 /// Fields to request from the Changes API. Minimized to reduce response size.
 const GDRIVE_CHANGES_FIELDS: &str = "\
     nextPageToken,newStartPageToken,\
@@ -43,14 +42,58 @@ const GDRIVE_CHANGES_FIELDS: &str = "\
 
 pub(crate) struct GoogleDriveDelta {
     client: reqwest::Client,
-    /// The folder ID that corresponds to the rclone remote root.
-    /// "root" for the drive root, or a specific folder ID for sub-paths.
+    api: String,
+    /// The folder rclone treats as the top of the remote: an id, or "root".
     root_folder_id: String,
+    /// Path below that folder, for remotes like `gdrive:Work/2026`.
+    root_path: String,
+    folders: Mutex<GoogleFolders>,
     /// rclone binary path + remote name for fallback token refresh.
     rclone_bin: PathBuf,
     remote_name: String,
     /// OAuth state, refreshed as needed.
     auth: Mutex<GoogleAuth>,
+}
+
+/// Folders seen so far. Google reports only a parent id with each change.
+#[derive(Default)]
+struct GoogleFolders {
+    /// Real id of the folder our mount shows. Never the alias "root", which
+    /// Google accepts in requests but does not use in replies.
+    root_id: Option<String>,
+    /// id → (name, parents)
+    known: HashMap<String, (String, Vec<String>)>,
+}
+
+/// A client that can't wait forever for an answer.
+fn http_client() -> reqwest::Client {
+    reqwest::Client::builder().timeout(std::time::Duration::from_secs(120)).build()
+        .expect("setting up HTTPS")
+}
+
+fn parse_time(s: Option<&str>, path: &str) -> SystemTime {
+    match s.map(DateTime::parse_from_rfc3339) {
+        Some(Ok(t)) => t.into(),
+        Some(Err(e)) => { warn!(path, time = ?s, "unreadable modification time: {e}"); SystemTime::UNIX_EPOCH }
+        None => SystemTime::UNIX_EPOCH,
+    }
+}
+
+/// The name rclone gives an item, since not every name is a valid file name.
+fn rclone_name(name: &str) -> String {
+    match name { "." => return "．".into(), ".." => return "．．".into(), _ => {} }
+    let mut out = String::with_capacity(name.len());
+    for c in name.chars() {
+        match c {
+            '/' => out.push('／'),
+            '\u{7f}' => out.push('␡'),
+            c if (c as u32) < 0x20 => out.push(char::from_u32(0x2400 + c as u32).unwrap_or(c)),
+            // Looks like a replaced character already: rclone marks it.
+            '／' | '␡' | '‛' | '\u{2400}'..='\u{241f}' => { out.push('‛'); out.push(c); }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 struct GoogleAuth {
@@ -62,12 +105,16 @@ impl GoogleDriveDelta {
     pub(crate) fn new(
         oauth_token: OAuthToken,
         root_folder_id: String,
+        root_path: String,
         rclone_bin: PathBuf,
         remote_name: String,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
+            api: GDRIVE_API.into(),
             root_folder_id,
+            root_path,
+            folders: Mutex::default(),
             rclone_bin,
             remote_name,
             auth: Mutex::new(GoogleAuth {
@@ -132,282 +179,150 @@ impl GoogleDriveDelta {
         }
     }
 
-    /// Resolve the full path for a file by walking up its parent chain.
-    /// Returns None if the file is not under our root_folder_id.
-    fn resolve_path(
-        &self,
-        file_id: &str,
-        file_name: &str,
-        parents: &[String],
-        id_map: &HashMap<String, (String, Vec<String>)>, // id → (name, parents)
-    ) -> Option<String> {
-        if parents.is_empty() {
-            return None; // orphaned file
-        }
-
-        let parent_id = &parents[0]; // GDrive files have exactly one parent
-
-        // Walk up the parent chain to build path components
-        let mut components = vec![file_name.to_string()];
-        let mut current_parent = parent_id.clone();
-
-        // Safety: limit depth to prevent infinite loops
-        for _ in 0..100 {
-            if current_parent == self.root_folder_id {
-                // Reached our root — reverse and join
-                components.reverse();
-                return Some(components.join("/"));
+    /// Call the API. `None` means "not found".
+    async fn get<T: serde::de::DeserializeOwned>(
+        &self, what: &str, query: &[(&str, &str)],
+    ) -> Result<Option<T>, SyncError> {
+        let mut token = self.ensure_valid_token().await?;
+        let mut retried = false;
+        loop {
+            let resp = self.client.get(format!("{}/{what}", self.api))
+                .bearer_auth(&token).query(query).send().await
+                .map_err(|e| SyncError::Network(format!("Google Drive {what}: {e}")))?;
+            let status = resp.status();
+            // The token may have expired between our check and the call.
+            if status == reqwest::StatusCode::UNAUTHORIZED && !retried {
+                warn!("Google API returned 401; refreshing the login and retrying");
+                token = self.force_refresh_token().await?;
+                retried = true;
+                continue;
             }
-
-            if let Some((name, grandparents)) = id_map.get(&current_parent) {
-                components.push(name.clone());
-                if grandparents.is_empty() {
-                    return None; // orphaned parent chain
-                }
-                current_parent = grandparents[0].clone();
-            } else {
-                // Parent not in our change set and not root — we'd need an
-                // API call to resolve. For now, skip this file.
-                debug!(
-                    file_id = file_id,
-                    parent_id = %current_parent,
-                    "skipping file: parent not in change set or cache"
-                );
-                return None;
-            }
+            if status == reqwest::StatusCode::NOT_FOUND { return Ok(None); }
+            let body = resp.text().await
+                .map_err(|e| SyncError::Network(format!("Google Drive {what}: {e}")))?;
+            if !status.is_success() { return Err(Self::map_http_error(status, &body)); }
+            return serde_json::from_str(&body).map(Some)
+                .map_err(|e| SyncError::Fatal(format!("Google Drive {what}: unexpected answer: {e}")));
         }
-
-        warn!(file_id = file_id, "path resolution exceeded depth limit");
-        None
     }
 
-    /// Fetch metadata for a single file by ID (used for parent resolution).
-    async fn get_file_metadata(
-        &self,
-        file_id: &str,
-        token: &str,
-    ) -> Result<Option<(String, Vec<String>)>, SyncError> {
-        let resp = self.client
-            .get(format!("{GDRIVE_FILES_URL}/{file_id}"))
-            .bearer_auth(token)
-            .query(&[("fields", "name,parents")])
-            .send()
-            .await
-            .map_err(|e| SyncError::Network(format!("get file metadata: {e}")))?;
-
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
-            return Ok(None);
+    /// The real id of the folder our mount shows.
+    async fn root_id(&self, folders: &mut GoogleFolders) -> Result<String, SyncError> {
+        if let Some(id) = &folders.root_id { return Ok(id.clone()); }
+        let missing = |what: &str| SyncError::Fatal(format!("Google Drive: folder {what:?} not found"));
+        let top: GDriveId = self.get(&format!("files/{}", self.root_folder_id), &[("fields", "id")]).await?
+            .ok_or_else(|| missing(&self.root_folder_id))?;
+        let mut id = top.id;
+        for name in self.root_path.split('/').filter(|n| !n.is_empty()) {
+            let quoted = name.replace('\\', "\\\\").replace('\'', "\\'");
+            let q = format!("'{id}' in parents and name = '{quoted}' and mimeType = '{GOOGLE_FOLDER}' and trashed = false");
+            let found: GDriveIdList = self.get("files", &[("q", &q), ("fields", "files(id)")]).await?
+                .ok_or_else(|| missing(name))?;
+            id = found.files.into_iter().next().ok_or_else(|| missing(name))?.id;
         }
-        if !resp.status().is_success() {
-            let status = resp.status();
-            let body = resp.text().await.unwrap_or_default();
-            return Err(Self::map_http_error(status, &body));
+        folders.root_id = Some(id.clone());
+        Ok(id)
+    }
+
+    /// Path of an item below our root, or `None` if it isn't below it. Not
+    /// being able to find out is an error: skipping the change would lose it.
+    async fn path_of(
+        &self, folders: &mut GoogleFolders, root: &str, name: &str, parents: &[String],
+    ) -> Result<Option<String>, SyncError> {
+        let mut parts = vec![rclone_name(name)];
+        let mut next = parents.first().cloned(); // never more than one
+        for _ in 0..200 {
+            let Some(id) = next else { return Ok(None) };
+            if id == root {
+                parts.reverse();
+                return Ok(Some(parts.join("/")));
+            }
+            if !folders.known.contains_key(&id) {
+                let Some(f) = self.get::<GDriveFileMetadata>(
+                    &format!("files/{id}"), &[("fields", "id,name,parents")]).await?
+                else { return Ok(None) }; // not ours to see
+                folders.known.insert(id.clone(), (f.name, f.parents.unwrap_or_default()));
+            }
+            let (name, parents) = &folders.known[&id];
+            parts.push(rclone_name(name));
+            next = parents.first().cloned();
         }
-
-        let file: GDriveFileMetadata = resp.json().await
-            .map_err(|e| SyncError::Fatal(format!("parse file metadata: {e}")))?;
-
-        Ok(Some((file.name, file.parents.unwrap_or_default())))
+        Err(SyncError::Fatal(format!("Google Drive: folders of {name:?} are nested too deeply")))
     }
 }
 
 #[async_trait]
 impl DeltaProvider for GoogleDriveDelta {
     async fn start_token(&self) -> Result<String, SyncError> {
-        let mut token = self.ensure_valid_token().await?;
-
-        for attempt in 0..2 {
-            let resp = self.client
-                .get(GDRIVE_START_TOKEN_URL)
-                .bearer_auth(&token)
-                .send()
-                .await
-                .map_err(|e| SyncError::Network(format!("get start token: {e}")))?;
-
-            if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
-                warn!("Google API returned 401 on start_token; force-refreshing");
-                token = self.force_refresh_token().await?;
-                continue;
-            }
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-                return Err(Self::map_http_error(status, &body));
-            }
-
-            let body: GDriveStartTokenResponse = resp.json().await
-                .map_err(|e| SyncError::Fatal(format!("parse start token: {e}")))?;
-
-            return Ok(body.start_page_token);
-        }
-
-        Err(SyncError::Fatal("start_token failed after retry".into()))
+        let r: Option<GDriveStartTokenResponse> = self.get("changes/startPageToken", &[]).await?;
+        r.map(|r| r.start_page_token)
+            .ok_or_else(|| SyncError::Fatal("Google Drive has no change feed for this account".into()))
     }
 
-    async fn changes_since(
-        &self,
-        page_token: &str,
-    ) -> Result<(Vec<RemoteChange>, String), SyncError> {
-        let mut access_token = self.ensure_valid_token().await?;
-        let mut changes = Vec::new();
-        let mut current_token = page_token.to_string();
-        let mut retried_auth = false;
-
-        // id → (name, parents) for path resolution
-        let mut id_map: HashMap<String, (String, Vec<String>)> = HashMap::new();
-
-        // Phase 1: Paginate through all changes and collect raw data
-        let mut raw_changes: Vec<GDriveChange> = Vec::new();
-
+    async fn changes_since(&self, page_token: &str) -> Result<(Vec<RemoteChange>, String), SyncError> {
+        let mut raw: Vec<GDriveChange> = Vec::new();
+        let mut page_token = page_token.to_string();
         let next_token = loop {
-            let resp = self.client
-                .get(GDRIVE_CHANGES_URL)
-                .bearer_auth(&access_token)
-                .query(&[
-                    ("pageToken", current_token.as_str()),
-                    ("pageSize", "1000"),
-                    ("fields", GDRIVE_CHANGES_FIELDS),
-                    ("includeRemoved", "true"),
-                    ("restrictToMyDrive", "true"),
-                ])
-                .send()
-                .await
-                .map_err(|e| SyncError::Network(format!("changes request: {e}")))?;
-
-            if !resp.status().is_success() {
-                let status = resp.status();
-                let body = resp.text().await.unwrap_or_default();
-
-                // On 401, the token may have expired between our check and
-                // the API call. Force-refresh once and retry.
-                if status == reqwest::StatusCode::UNAUTHORIZED && !retried_auth {
-                    warn!("Google API returned 401; force-refreshing token and retrying");
-                    access_token = self.force_refresh_token().await?;
-                    retried_auth = true;
-                    continue;
-                }
-
-                return Err(Self::map_http_error(status, &body));
-            }
-
-            let page: GDriveChangesResponse = resp.json().await
-                .map_err(|e| SyncError::Fatal(format!("parse changes: {e}")))?;
-
-            for change in &page.changes {
-                if let Some(ref file) = change.file {
-                    id_map.insert(
-                        file.id.clone(),
-                        (file.name.clone(), file.parents.clone().unwrap_or_default()),
-                    );
-                }
-            }
-
-            raw_changes.extend(page.changes);
-
-            if let Some(nst) = page.new_start_page_token {
-                break nst;
-            } else if let Some(npt) = page.next_page_token {
-                current_token = npt;
-            } else {
-                return Err(SyncError::Fatal(
-                    "changes response has neither nextPageToken nor newStartPageToken".into(),
-                ));
+            let page: GDriveChangesResponse = self.get("changes", &[
+                ("pageToken", page_token.as_str()),
+                ("pageSize", "1000"),
+                ("fields", GDRIVE_CHANGES_FIELDS),
+                ("includeRemoved", "true"),
+                ("restrictToMyDrive", "true"),
+            ]).await?.ok_or_else(|| SyncError::Fatal("Google Drive changes: not found".into()))?;
+            raw.extend(page.changes);
+            match (page.new_start_page_token, page.next_page_token) {
+                (Some(done), _)    => break done,
+                (None, Some(next)) => page_token = next,
+                (None, None) => return Err(SyncError::Fatal(
+                    "changes response has neither nextPageToken nor newStartPageToken".into())),
             }
         };
+        if raw.is_empty() { return Ok((Vec::new(), next_token)); }
 
-        // Phase 2: Resolve missing parents from the API
-        // Collect parent IDs we need but don't have
-        let mut missing_parents: Vec<String> = Vec::new();
-        for change in &raw_changes {
-            if let Some(ref file) = change.file {
-                if let Some(ref parents) = file.parents {
-                    for pid in parents {
-                        if *pid != self.root_folder_id && !id_map.contains_key(pid) {
-                            missing_parents.push(pid.clone());
-                        }
-                    }
-                }
-            }
-        }
-        missing_parents.dedup();
-
-        // Fetch missing parents (limited to avoid excessive API calls)
-        let max_parent_lookups = 50;
-        for pid in missing_parents.iter().take(max_parent_lookups) {
-            if let Ok(Some((name, parents))) =
-                self.get_file_metadata(pid, &access_token).await
-            {
-                id_map.insert(pid.clone(), (name, parents));
-            }
-        }
-        if missing_parents.len() > max_parent_lookups {
-            warn!(
-                missing = missing_parents.len(),
-                fetched = max_parent_lookups,
-                "too many unknown parents; some files may be skipped"
-            );
+        let mut folders = self.folders.lock().await;
+        let folders = &mut *folders;
+        let root = self.root_id(folders).await?;
+        // All of them first: a file can be reported before its folder.
+        for f in raw.iter().filter_map(|c| c.file.as_ref()).filter(|f| f.is_folder()) {
+            folders.known.insert(f.id.clone(), (f.name.clone(), f.parents.clone().unwrap_or_default()));
         }
 
-        // Phase 3: Convert raw changes to RemoteChange
-        for change in raw_changes {
-            if change.removed {
-                // A removal carries only the id. That is enough to find the
-                // row; the path is a fallback and may stay empty.
-                let path = id_map.get(&change.file_id)
-                    .and_then(|(name, parents)| self.resolve_path(&change.file_id, name, parents, &id_map))
-                    .unwrap_or_default();
-                changes.push(RemoteChange::Deleted { path, item_id: Some(change.file_id.clone()) });
+        let mut changes = Vec::with_capacity(raw.len());
+        for change in raw {
+            let Some(id) = change.file_id else { continue }; // about a shared drive, not a file
+            if id == root { continue; }
+            let deleted = |path: Option<String>| RemoteChange::Deleted {
+                path: path.unwrap_or_default(), item_id: Some(id.clone()) };
+            let Some(file) = change.file.filter(|_| !change.removed) else {
+                // Carries only the id, which is enough to find the row.
+                changes.push(deleted(None));
+                continue;
+            };
+            let path = self.path_of(folders, &root, &file.name, file.parents.as_deref().unwrap_or(&[])).await?;
+            // Outside our root: perhaps it was moved there.
+            let Some(path) = path.clone().filter(|_| !file.trashed) else {
+                changes.push(deleted(path));
+                continue;
+            };
+            if file.mime_type.as_deref().is_some_and(|m| m.starts_with("application/vnd.google-apps.")) && !file.is_folder() {
+                let dir = path.rsplit_once('/').map_or("/", |(d, _)| d).to_owned();
+                changes.push(RemoteChange::Relist { dir, item_id: id });
                 continue;
             }
-
-            let file = match change.file {
-                Some(f) => f,
-                None => continue,
-            };
-
-            if file.trashed {
-                // Trashed = deleted
-                let parents = file.parents.as_deref().unwrap_or(&[]);
-                let path = self.resolve_path(&file.id, &file.name, parents, &id_map).unwrap_or_default();
-                changes.push(RemoteChange::Deleted { path, item_id: Some(file.id.clone()) });
-                continue;
-            }
-
-            let parents = file.parents.as_deref().unwrap_or(&[]);
-            let path = match self.resolve_path(&file.id, &file.name, parents, &id_map) {
-                Some(p) => p,
-                None => continue, // not under our root
-            };
-
-            let is_dir = file.mime_type.as_deref()
-                == Some("application/vnd.google-apps.folder");
-
-            let mtime = file.modified_time.as_deref()
-                .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(SystemTime::from)
-                .unwrap_or(SystemTime::UNIX_EPOCH);
-
-            let meta = RemoteMetadata {
+            changes.push(RemoteChange::Added { meta: RemoteMetadata {
+                name:      rclone_name(&file.name),
+                size:      file.size.unwrap_or(0).max(0) as u64,
+                mtime:     parse_time(file.modified_time.as_deref(), &path),
+                is_dir:    file.is_folder(),
+                etag:      file.md5_checksum,
+                checksum:  None,
+                mime_type: file.mime_type,
+                item_id:   Some(id),
                 path,
-                name: file.name.clone(),
-                size: file.size.unwrap_or(0) as u64,
-                mtime,
-                is_dir,
-                etag: file.md5_checksum.clone(),
-                checksum: None,
-                mime_type: file.mime_type.clone(),
-                item_id: Some(file.id.clone()),
-            };
-
-            changes.push(RemoteChange::Added { meta });
+            }});
         }
-
-        debug!(
-            change_count = changes.len(),
-            "Google Drive delta fetch complete"
-        );
-
+        debug!(change_count = changes.len(), "Google Drive delta fetch complete");
         Ok((changes, next_token))
     }
 }
@@ -435,8 +350,18 @@ struct GDriveChange {
     #[serde(default)]
     removed: bool,
     #[serde(rename = "fileId")]
-    file_id: String,
+    file_id: Option<String>,
     file: Option<GDriveFileMetadata>,
+}
+
+#[derive(Deserialize)]
+struct GDriveId { id: String }
+
+#[derive(Deserialize)]
+struct GDriveIdList { files: Vec<GDriveId> }
+
+impl GDriveFileMetadata {
+    fn is_folder(&self) -> bool { self.mime_type.as_deref() == Some(GOOGLE_FOLDER) }
 }
 
 #[derive(Deserialize)]
@@ -493,7 +418,7 @@ impl OneDriveDelta {
         remote_name: String,
     ) -> Self {
         Self {
-            client: reqwest::Client::new(),
+            client: http_client(),
             root_path,
             drive_url,
             rclone_bin,
@@ -774,30 +699,26 @@ impl DeltaProvider for OneDriveDelta {
                     continue;
                 }
 
-                // Skip the root folder itself
-                if item.parent_reference.is_none() {
+                // The root folder itself.
+                let parent = item.parent_reference.as_ref().map(|p| p.path.as_deref().unwrap_or(""));
+                if item.root.is_some() || parent.is_none()
+                    || (parent == Some("") && item.folder.is_some() && item.name.as_deref() == Some("root"))
+                {
                     continue;
                 }
-
-                let path = match self.resolve_item_path(&item) {
-                    Some(p) => p,
-                    None => continue,
+                let (Some(name), true) = (item.name.clone(), parent.and_then(strip_onedrive_root_prefix).is_some()) else {
+                    changes.push(RemoteChange::Unresolved { what: format!("OneDrive item {} in {parent:?}", item.id) });
+                    continue;
                 };
-
-                // resolve_item_path already returned None for nameless
-                // items, but the type system doesn't know that. Pull the
-                // name eagerly here so the unwrap is local and obvious.
-                let name = match item.name.as_deref() {
-                    Some(n) => n.to_string(),
-                    None    => continue,
+                let Some(path) = self.resolve_item_path(&item) else {
+                    // Outside our root: perhaps it was moved there.
+                    changes.push(RemoteChange::Deleted { path: String::new(), item_id: Some(item.id) });
+                    continue;
                 };
 
                 let is_dir = item.folder.is_some();
 
-                let mtime = item.last_modified_date_time.as_deref()
-                    .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(SystemTime::from)
-                    .unwrap_or(SystemTime::UNIX_EPOCH);
+                let mtime = parse_time(item.last_modified_date_time.as_deref(), &path);
 
                 let etag = item.file.as_ref()
                     .and_then(|f| f.hashes.as_ref())
@@ -875,6 +796,8 @@ struct OneDriveItem {
     last_modified_date_time: Option<String>,
     #[serde(rename = "parentReference")]
     parent_reference: Option<OneDriveParentRef>,
+    /// Present on the drive's top folder.
+    root: Option<serde_json::Value>,
     /// Present if this item is a folder.
     folder: Option<serde_json::Value>,
     /// Present if this item is a file.
@@ -1075,60 +998,99 @@ mod tests {
 
     // ── Path resolution tests ────────────────────────────────────────────
 
-    fn make_gdrive_delta(root_folder_id: &str) -> GoogleDriveDelta {
+    fn make_gdrive_delta(root_path: &str) -> GoogleDriveDelta {
         GoogleDriveDelta::new(
             OAuthToken {
                 access_token: String::new(),
                 refresh_token: String::new(),
-                expiry: Utc::now(),
+                expiry: Utc::now() + chrono::Duration::hours(1),
                 token_type: "Bearer".into(),
             },
-            root_folder_id.into(),
-            PathBuf::from("/usr/bin/rclone"),
-            "test".into(),
+            "root".into(), root_path.into(), PathBuf::from("/nonexistent/rclone"), "test".into(),
         )
     }
 
-    #[test]
-    fn test_resolve_path_direct_child_of_root() {
-        let delta = make_gdrive_delta("root");
-
-        let id_map = HashMap::new();
-        let path = delta.resolve_path("file1", "report.pdf", &["root".into()], &id_map);
-        assert_eq!(path.unwrap(), "report.pdf");
+    /// A stand-in for Google: answers by the start of the request path.
+    async fn google(root_path: &str, answers: &[(&str, u16, &str)]) -> GoogleDriveDelta {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mut d = make_gdrive_delta(root_path);
+        d.api = format!("http://{}", listener.local_addr().unwrap());
+        let answers: Vec<_> = answers.iter().map(|(p, s, b)| (p.to_string(), *s, b.to_string())).collect();
+        tokio::spawn(async move {
+            loop {
+                let (mut s, _) = listener.accept().await.unwrap();
+                let mut req = Vec::new();
+                while !req.ends_with(b"\r\n\r\n") { req.push(s.read_u8().await.unwrap()); }
+                let req = String::from_utf8(req).unwrap();
+                let path = req.split(' ').nth(1).unwrap();
+                let (status, body) = answers.iter().find(|(p, _, _)| path.starts_with(p.as_str()))
+                    .map_or((404, "{}".to_string()), |(_, s, b)| (*s, b.clone()));
+                s.write_all(format!("HTTP/1.1 {status} x\r\nconnection: close\r\ncontent-length: {}\r\n\r\n{body}",
+                    body.len()).as_bytes()).await.unwrap();
+            }
+        });
+        d
     }
 
-    #[test]
-    fn test_resolve_path_nested() {
-        let delta = make_gdrive_delta("root");
+    const ROOT: (&str, u16, &str) = ("/files/root?", 200, r#"{"id":"R1"}"#);
 
-        let mut id_map = HashMap::new();
-        id_map.insert("folder_a".into(), ("Documents".into(), vec!["root".into()]));
-        id_map.insert("folder_b".into(), ("Work".into(), vec!["folder_a".into()]));
-
-        let path = delta.resolve_path("file1", "report.pdf", &["folder_b".into()], &id_map);
-        assert_eq!(path.unwrap(), "Documents/Work/report.pdf");
+    fn feed(files: &str) -> String { format!(r#"{{"newStartPageToken":"t2","changes":[{files}]}}"#) }
+    fn show(c: &RemoteChange) -> String {
+        match c {
+            RemoteChange::Added { meta } | RemoteChange::Modified { meta, .. } =>
+                format!("+{}{}", meta.path, if meta.is_dir { "/" } else { "" }),
+            RemoteChange::Deleted { path, item_id } => format!("-{path}#{}", item_id.as_deref().unwrap_or("")),
+            RemoteChange::Relist { dir, item_id } => format!("?{dir}#{item_id}"),
+            RemoteChange::Unresolved { what } => format!("!{what}"),
+        }
     }
 
-    #[test]
-    fn test_resolve_path_not_under_root() {
-        let delta = make_gdrive_delta("specific_folder_id");
-
-        let mut id_map = HashMap::new();
-        // Parent chain doesn't reach our root folder
-        id_map.insert("other_root".into(), ("Other".into(), vec![]));
-
-        let path = delta.resolve_path("file1", "report.pdf", &["other_root".into()], &id_map);
-        assert!(path.is_none());
+    /// Google reports the real id of the top folder, never "root", and only
+    /// the direct parent of each item.
+    #[tokio::test]
+    async fn google_changes_are_placed_by_their_parents() {
+        let folder = GOOGLE_FOLDER;
+        let changes = feed(&[
+            r#"{"fileId":"f0","file":{"id":"f0","name":"top.bin","size":"5","parents":["R1"]}}"#.to_string(),
+            // Listed before the folder it is in.
+            r#"{"fileId":"f1","file":{"id":"f1","name":"a/b","parents":["new"]}}"#.into(),
+            format!(r#"{{"fileId":"new","file":{{"id":"new","name":"New","mimeType":"{folder}","parents":["p2"]}}}}"#),
+            r#"{"fileId":"d1","file":{"id":"d1","name":"Letter","mimeType":"application/vnd.google-apps.document","parents":["p2"]}}"#.into(),
+            r#"{"fileId":"g1","removed":true}"#.into(),
+            r#"{"fileId":"g2","file":{"id":"g2","name":"old","trashed":true,"parents":["p2"]}}"#.into(),
+            r#"{"fileId":"s1","file":{"id":"s1","name":"shared with me"}}"#.into(),
+            r#"{"fileId":"s2","file":{"id":"s2","name":"x","parents":["hidden"]}}"#.into(),
+            r#"{"removed":false}"#.into(),
+        ].join(","));
+        let d = google("", &[ROOT, ("/changes?", 200, &changes),
+            ("/files/p2?", 200, r#"{"id":"p2","name":"Sub","parents":["p1"]}"#),
+            ("/files/p1?", 200, r#"{"id":"p1","name":"Docs","parents":["R1"]}"#)]).await;
+        let (got, token) = d.changes_since("t1").await.unwrap();
+        assert_eq!(token, "t2");
+        assert_eq!(got.iter().map(show).collect::<Vec<_>>(), [
+            "+top.bin", "+Docs/Sub/New/a／b", "+Docs/Sub/New/", "?Docs/Sub#d1", "-#g1", "-Docs/Sub/old#g2", "-#s1", "-#s2"]);
     }
 
-    #[test]
-    fn test_resolve_path_no_parents() {
-        let delta = make_gdrive_delta("root");
+    /// Skipping a change we failed to look up would lose it for good.
+    #[tokio::test]
+    async fn google_failed_lookup_fails_the_poll() {
+        let changes = feed(r#"{"fileId":"f","file":{"id":"f","name":"f","parents":["p"]}}"#);
+        for bad in [(500, "oops"), (200, r#"{"unexpected":1}"#)] {
+            let d = google("", &[ROOT, ("/changes?", 200, &changes), ("/files/p?", bad.0, bad.1)]).await;
+            assert!(d.changes_since("t1").await.is_err(), "{bad:?}");
+        }
+    }
 
-        let id_map = HashMap::new();
-        let path = delta.resolve_path("file1", "orphan.txt", &[], &id_map);
-        assert!(path.is_none());
+    #[tokio::test]
+    async fn google_remote_that_is_a_subfolder() {
+        let changes = feed(r#"{"fileId":"a","file":{"id":"a","name":"a","parents":["W"]}},{"fileId":"b","file":{"id":"b","name":"b","parents":["R1"]}}"#);
+        let answers = [ROOT, ("/changes?", 200, changes.as_str()), ("/files?q=", 200, r#"{"files":[{"id":"W"}]}"#),
+            ("/files/R1?", 200, r#"{"id":"R1","name":"My Drive"}"#)];
+        let d = google("Work", &answers).await;
+        assert_eq!(d.changes_since("t1").await.unwrap().0.iter().map(show).collect::<Vec<_>>(), ["+a", "-#b"]);
+        let d = google("Gone", &[ROOT, ("/changes?", 200, &changes), ("/files?q=", 200, r#"{"files":[]}"#)]).await;
+        assert!(d.changes_since("t1").await.is_err());
     }
 
     // ── HTTP error mapping tests ─────────────────────────────────────────
@@ -1316,6 +1278,7 @@ mod tests {
 
     fn make_onedrive_item(name: &str, parent_path: &str) -> OneDriveItem {
         OneDriveItem {
+            root: None,
             id: format!("od-id-{name}"),
             name: Some(name.into()),
             size: Some(100),
@@ -1407,6 +1370,7 @@ mod tests {
     fn test_onedrive_resolve_no_parent() {
         let delta = make_onedrive_delta("");
         let item = OneDriveItem {
+            root: None,
             id: "od-root-id".into(),
             name: Some("root".into()),
             size: None,
@@ -1527,6 +1491,7 @@ mod tests {
         // the item landed at the mount root.
         let delta = make_onedrive_delta("");
         let item = OneDriveItem {
+            root: None,
             id: "od-id".into(),
             name: Some("orphan.txt".into()),
             size: Some(1),

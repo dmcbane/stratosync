@@ -311,6 +311,9 @@ fn render(
                 m.poller.consecutive_failures, m.poller.current_interval_secs,
                 m.poller.last_error.as_ref().map(|e| format!("\nerror: {e}")).unwrap_or_default(),
             );
+            if let Some(e) = &m.status_error {
+                text.push_str(&format!("\nstatus incomplete: {e}"));
+            }
             if m.hydration.consecutive_failures > 0 {
                 text.push_str(&format!(
                     "\nhydration: {} consecutive fail(s){}",

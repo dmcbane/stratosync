@@ -168,7 +168,7 @@ impl TryFrom<RcloneLsJsonEntry> for RemoteMetadata {
     fn try_from(e: RcloneLsJsonEntry) -> Result<Self, Self::Error> {
         let mtime = chrono::DateTime::parse_from_rfc3339(&e.mod_time)
             .map(SystemTime::from)
-            .unwrap_or(SystemTime::UNIX_EPOCH);
+            .map_err(|err| anyhow::anyhow!("{:?}: bad time {:?}: {err}", e.path, e.mod_time))?;
 
         // Prefer SHA-1 or MD5 as a stable content identifier; fall back to
         // provider-specific ID (Google Drive file ID, etc.) as a poor-man's
@@ -202,7 +202,9 @@ impl TryFrom<RcloneLsJsonEntry> for RemoteMetadata {
             // same value for both is a transitional convenience —
             // backends with real etags get to keep them, and item_id
             // still serves rename detection.
-            item_id:   e.id,
+            // rclone gives a shortcut as `target\tshortcut`; changes are
+            // reported for the shortcut.
+            item_id:   e.id.map(|id| id.rsplit('\t').next().unwrap_or(&id).to_owned()),
         })
     }
 }
@@ -220,6 +222,11 @@ pub enum RemoteChange {
     /// Google Drive both expose IDs on delete events; backends without
     /// a stable-ID concept pass None and the path fallback handles them.
     Deleted  { path: String, item_id: Option<String> },
+    /// Something changed in folder `dir`, but only a listing tells what the
+    /// item is called for us (rclone shows a Google document as `x.docx`).
+    Relist   { dir: String, item_id: String },
+    /// A change we can't place at all. Only a full listing helps.
+    Unresolved { what: String },
 }
 
 // ── Sync queue operations ─────────────────────────────────────────────────────

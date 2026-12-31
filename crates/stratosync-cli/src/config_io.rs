@@ -16,6 +16,7 @@ pub fn validate(cfg: &Config) -> Result<()> {
     use std::collections::HashSet;
     let mut names = HashSet::new();
     let mut paths = HashSet::new();
+    cfg.daemon.sync.check_sizes()?;
     for m in &cfg.mounts {
         if m.name.is_empty()           { anyhow::bail!("mount name must not be empty"); }
         if !m.remote.contains(':')     { anyhow::bail!("mount.{}: remote must be rclone path (e.g. gdrive:/)", m.name); }

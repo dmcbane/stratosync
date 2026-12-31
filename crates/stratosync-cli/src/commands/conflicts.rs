@@ -42,8 +42,8 @@ pub async fn list(config_path: &Path) -> Result<()> {
                 .unwrap_or_else(|| "unknown".into());
 
             // Locate the canonical entry so we can show its FUSE path.
-            let canonical_fuse = if let Ok(Some(canon)) =
-                find_conflict_sibling(&db, mount_id, sibling).await
+            let canonical_fuse = if let Some(canon) =
+                find_conflict_sibling(&db, mount_id, sibling).await?
             {
                 let rel = canon.remote_path.trim_start_matches('/');
                 Some(mount_fuse.join(rel))
@@ -164,7 +164,7 @@ async fn resolve_path(config_path: &Path, user_path: &Path) -> Result<ResolveCon
                     )?.query_map(
                         rusqlite::params![mount_id, fuse_name],
                         |r| Ok(r.get::<_, i64>(0)? as u64),
-                    )?.filter_map(|r| r.ok()).collect();
+                    )?.collect::<rusqlite::Result<_>>()?;
                     inodes.into_iter().next()
                 };
                 match inode {
@@ -242,7 +242,7 @@ async fn find_conflict_sibling(
                 )?.query_map(
                     rusqlite::params![mount_id, entry.parent, canonical_name],
                     |r| r.get(0),
-                )?.filter_map(|r| r.ok()).collect();
+                )?.collect::<rusqlite::Result<_>>()?;
                 rows.first().map(|&i| i as u64)
             } else {
                 None
@@ -258,7 +258,7 @@ async fn find_conflict_sibling(
             )?.query_map(
                 rusqlite::params![mount_id, entry.parent, format!("{stem}.conflict.%")],
                 |r| r.get(0),
-            )?.filter_map(|r| r.ok()).collect();
+            )?.collect::<rusqlite::Result<_>>()?;
             rows.first().map(|&i| i as u64)
         }
         // `conn` dropped here — lock released.
@@ -407,8 +407,14 @@ pub async fn merge(config_path: &Path, path: &Path) -> Result<()> {
             ).await?;
 
             // Update base version to the merged result
-            if let Ok(hash) = base_store.store_base(cache_path) {
-                let _ = ctx.db.set_base_hash(ctx.entry.inode, ctx.mount_id, &hash, 0).await;
+            let stored = match base_store.store_base(cache_path) {
+                Ok(hash) => ctx.db.set_base_hash(ctx.entry.inode, ctx.mount_id, &hash, 0).await,
+                Err(e)   => Err(e),
+            };
+            if let Err(e) = stored {
+                // Merging against the old base later would undo changes.
+                eprintln!("warning: merged version not recorded for later merges: {e:#}");
+                ctx.db.remove_base_hash(ctx.entry.inode, ctx.mount_id).await?;
             }
 
             println!("Merge succeeded cleanly — conflict resolved.");
@@ -465,7 +471,8 @@ pub async fn cleanup(config_path: &Path, dry_run: bool) -> Result<()> {
         println!("{}", "─".repeat(60));
 
         let work_dir = mount.cache_dir().join(".meta").join("cleanup");
-        std::fs::create_dir_all(&work_dir).ok();
+        std::fs::create_dir_all(&work_dir)
+            .with_context(|| format!("create {}", work_dir.display()))?;
 
         for (i, sibling) in entries.into_iter().enumerate() {
             total_checked += 1;
@@ -644,8 +651,7 @@ async fn collect_conflict_entries(db: &StateDb, mount_id: u32) -> Result<Vec<Fil
          ORDER BY mtime DESC",
     )?
     .query_map(rusqlite::params![mount_id], |r| Ok(r.get::<_, i64>(0)? as u64))?
-    .filter_map(|r| r.ok())
-    .collect();
+    .collect::<rusqlite::Result<_>>()?;
 
     drop(conn);
 

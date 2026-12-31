@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use anyhow::{bail, Result};
 use async_trait::async_trait;
-use tracing::{debug, warn};
+use tracing::{debug, info, warn};
 
 use crate::types::{RemoteMetadata, RcloneLsJsonEntry, SyncError};
 
@@ -359,7 +359,7 @@ impl RcloneBackend {
         let config = match rclone_config::rclone_config_show(&self.rclone_bin, remote_name).await {
             Ok(c) => c,
             Err(e) => {
-                debug!("delta init: could not read rclone config for {remote_name}: {e}");
+                warn!("delta init: could not read rclone config for {remote_name}: {e}");
                 return;
             }
         };
@@ -397,16 +397,19 @@ impl RcloneBackend {
                     }
                 };
 
-                // Determine root folder ID. If the remote root has a sub-path,
-                // we'd need to resolve it to a folder ID. For now, use "root"
-                // for the drive root.
-                let root_folder_id = config.get("root_folder_id")
-                    .cloned()
-                    .unwrap_or_else(|| "root".to_string());
+                let set = |key: &str| config.get(key).filter(|v| !v.is_empty());
+                // The change feed we use covers "My Drive" only.
+                if set("team_drive").is_some() || set("shared_with_me").is_some_and(|v| v == "true") {
+                    info!("{remote_name}: shared drives have no change feed here; listing everything instead");
+                    return;
+                }
+                let root_folder_id = set("root_folder_id").cloned().unwrap_or_else(|| "root".to_string());
+                let root_path = self.remote_root.split_once(':').map_or("", |(_, p)| p).to_owned();
 
                 self.delta = Some(Box::new(delta::GoogleDriveDelta::new(
                     oauth,
                     root_folder_id,
+                    root_path,
                     self.rclone_bin.clone(),
                     remote_name.to_string(),
                 )));
@@ -550,16 +553,6 @@ impl RcloneBackend {
         let stderr = child.stderr.take()
             .ok_or_else(|| SyncError::Fatal("rclone stderr pipe missing".into()))?;
 
-        // Drain stdout into memory in parallel so the pipe doesn't fill
-        // and block rclone (it's normally small for `copyto` but we
-        // want to be safe).
-        let stdout_task = tokio::spawn(async move {
-            let mut buf = Vec::new();
-            let mut rd = BufReader::new(stdout);
-            tokio::io::AsyncReadExt::read_to_end(&mut rd, &mut buf).await
-                .map(|_| buf)
-        });
-
         // Liveness signal shared with the stall watchdog below. The stderr
         // task bumps it whenever a line shows real progress (see
         // `stderr_line_shows_liveness`); a counter that stops advancing
@@ -568,24 +561,45 @@ impl RcloneBackend {
         let activity = std::sync::Arc::new(AtomicU64::new(0));
         let activity_stderr = std::sync::Arc::clone(&activity);
 
+        let activity_stdout = std::sync::Arc::clone(&activity);
+
+        // Drain stdout into memory in parallel so the pipe doesn't fill
+        // and block rclone (it's normally small for `copyto` but we
+        // want to be safe).
+        let stdout_task = tokio::spawn(async move {
+            let mut buf = Vec::new();
+            let mut rd = BufReader::new(stdout);
+            // Output is progress too: a listing prints as it goes.
+            while tokio::io::AsyncReadExt::read_buf(&mut rd, &mut buf).await? > 0 {
+                activity_stdout.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok::<_, std::io::Error>(buf)
+        });
+
         // Drain stderr line-by-line; emit progress on transfer lines,
         // collect everything for error mapping if the process fails.
         let stderr_task = tokio::spawn(async move {
             let mut full = String::new();
-            let mut lines = BufReader::new(stderr).lines();
+            let mut rd = BufReader::new(stderr);
             let mut last_bytes = None;
-            while let Ok(Some(line)) = lines.next_line().await {
-                if stderr_line_shows_liveness(&line, &mut last_bytes) {
+            let mut raw = Vec::new();
+            // As bytes: file names in messages need not be valid text, and
+            // giving up on one would make a healthy transfer look stalled.
+            while { raw.clear(); rd.read_until(b'\n', &mut raw).await? > 0 } {
+                let line = String::from_utf8_lossy(&raw);
+                let line = line.trim_end();
+                if line.contains("\"level\":\"warning\"") { warn!("rclone: {}", parse_rclone_error(line)); }
+                if stderr_line_shows_liveness(line, &mut last_bytes) {
                     activity_stderr.fetch_add(1, Ordering::Relaxed);
                 }
-                if let Some(bytes) = parse_rclone_progress_line(&line) {
+                if let Some(bytes) = parse_rclone_progress_line(line) {
                     // Channel closed = consumer gone; drop the value.
                     let _ = progress.try_send(bytes);
                 }
-                full.push_str(&line);
+                full.push_str(line);
                 full.push('\n');
             }
-            full
+            Ok::<_, std::io::Error>(full)
         });
 
         // Stall watchdog. Wait for rclone to exit, but abort if it makes
@@ -620,7 +634,8 @@ impl RcloneBackend {
             .map_err(|e| SyncError::Fatal(format!("stdout reader join: {e}")))?
             .map_err(SyncError::Io)?;
         let stderr_str = stderr_task.await
-            .map_err(|e| SyncError::Fatal(format!("stderr reader join: {e}")))?;
+            .map_err(|e| SyncError::Fatal(format!("stderr reader join: {e}")))?
+            .map_err(SyncError::Io)?;
 
         // Output-size cap mirrors `run`.
         const MAX_OUTPUT: usize = 256 * 1024 * 1024;
@@ -745,7 +760,10 @@ impl Backend for RcloneBackend {
         let rp    = self.rpath(path);
         // --hash requests content hashes (MD5/SHA-1) for reliable change detection.
         // Google Drive returns MD5 for free; other backends may compute on the fly.
-        let bytes = self.run(&["lsjson", "--recursive", "--hash", &rp]).await?;
+        // Hundreds of thousands of files take many minutes, so there is no
+        // time limit as long as rclone keeps listing.
+        let (progress, _) = tokio::sync::mpsc::channel(1);
+        let bytes = self.run_with_progress(&["lsjson", "--recursive", "--hash", &rp], progress).await?;
         Self::parse_lsjson(&bytes)
     }
 
@@ -1185,6 +1203,12 @@ pub mod mock {
             ));
         }
 
+        /// Listings name folders too, like rclone's.
+        pub fn seed_dir(&self, path: &str) {
+            self.seed_file(path, b"");
+            self.inner.lock().unwrap().files.get_mut(path).unwrap().0.is_dir = true;
+        }
+
         /// Remove a file from the mock (simulates remote deletion).
         pub fn remove_file(&self, path: &str) {
             self.inner.lock().unwrap().files.remove(path);
@@ -1223,6 +1247,8 @@ pub mod mock {
             self.inner.lock().unwrap().delta_enabled = true;
         }
 
+        pub fn clear_failures(&self) { self.inner.lock().unwrap().fail_paths.clear(); }
+
         /// Push a change that will be returned by the next `changes_since` call.
         pub fn push_change(&self, change: RemoteChange) {
             self.inner.lock().unwrap().pending_changes.push(change);
@@ -1252,6 +1278,9 @@ pub mod mock {
         }
 
         async fn list_recursive(&self, path: &str) -> Result<Vec<RemoteMetadata>, SyncError> {
+            if self.inner.lock().unwrap().fail_paths.contains(path) {
+                return Err(SyncError::Network(format!("injected failure: {path}")));
+            }
             self.list(path).await
         }
 

@@ -44,6 +44,8 @@ struct MountStatus {
     upload_failures: u32,
     /// Last upload error, preserved across recoveries.
     last_upload_error: Option<String>,
+    /// Why the status could not be read. Must not look like "all is well".
+    error: Option<String>,
 }
 
 impl MountStatus {
@@ -57,6 +59,9 @@ impl MountStatus {
     fn is_degraded(&self) -> bool {
         self.is_hydration_degraded() || self.is_upload_degraded()
     }
+    fn needs_attention(&self) -> bool {
+        self.conflicts > 0 || self.is_degraded() || self.error.is_some()
+    }
 }
 
 #[derive(Clone, Default)]
@@ -69,7 +74,7 @@ impl GlobalStatus {
         // Order matters: a stalled transfer or active conflict is louder
         // than a normal in-flight sync. Both use the same icon; `tooltip`
         // is what ranks conflicts above stalls.
-        if self.mounts.iter().any(|m| m.conflicts > 0 || m.is_degraded()) {
+        if self.mounts.iter().any(MountStatus::needs_attention) {
             "dialog-warning"
         } else if self.mounts.iter().any(|m| m.syncing > 0) {
             "sync-synchronizing"
@@ -107,6 +112,8 @@ impl GlobalStatus {
             } else {
                 format!("stratosync: transfers stalled on {} mount(s)", stalled.len())
             }
+        } else if let Some(m) = self.mounts.iter().find(|m| m.error.is_some()) {
+            format!("stratosync: can't read the status of {}", m.name)
         } else if total_syncing > 0 {
             format!("stratosync: syncing {} file(s)", total_syncing)
         } else {
@@ -119,8 +126,11 @@ impl GlobalStatus {
 
 fn poll_status() -> GlobalStatus {
     let config_path = default_config_path();
-    let Ok(cfg) = load_config(&config_path) else {
-        return GlobalStatus::default();
+    let cfg = match load_config(&config_path) {
+        Ok(cfg) => cfg,
+        Err(e) => return GlobalStatus { mounts: vec![MountStatus {
+            name: "configuration".into(), error: Some(format!("{}: {e:#}", config_path.display())), ..Default::default()
+        }] },
     };
 
     let mut mounts = Vec::new();
@@ -139,84 +149,56 @@ fn poll_mount(mount: &stratosync_core::config::MountConfig) -> MountStatus {
         ..Default::default()
     };
 
-    // Check if FUSE mount is active
-    let mount_path = expand_tilde(&mount.resolved_mount_path());
-    ms.mounted = is_fuse_mounted(&mount_path);
+    if let Err(e) = read_status(mount, &db_path, &mut ms) { ms.error = Some(format!("{e:#}")); }
+    ms
+}
 
-    if !db_path.exists() { return ms; }
+fn read_status(mount: &stratosync_core::config::MountConfig, db_path: &std::path::Path, ms: &mut MountStatus) -> Result<()> {
+    use rusqlite::OptionalExtension;
+    ms.mounted = is_fuse_mounted(&expand_tilde(&mount.resolved_mount_path()))?;
+    if !db_path.exists() { return Ok(()); } // never started yet
 
-    let Ok(conn) = rusqlite::Connection::open_with_flags(
-        &db_path,
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
             | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else { return ms };
+    )?;
+    let mount_id: Option<u32> = conn.query_row(
+        "SELECT id FROM mounts WHERE name = ?1", rusqlite::params![mount.name], |r| r.get(0),
+    ).optional()?;
+    let Some(mount_id) = mount_id else { return Ok(()) };
 
-    let mount_id: u32 = conn.query_row(
-        "SELECT id FROM mounts WHERE name = ?1",
-        rusqlite::params![mount.name],
-        |r| r.get(0),
-    ).unwrap_or(0);
-    if mount_id == 0 { return ms; }
+    let number = |sql: &str| conn.query_row(sql, rusqlite::params![mount_id], |r| r.get::<_, i64>(0)).map(|n| n as u64);
+    ms.cache_used = number(
+        "SELECT COALESCE(SUM(cache_size), 0) FROM file_index WHERE mount_id=?1 AND cache_size IS NOT NULL")?;
+    ms.syncing = number(
+        "SELECT COUNT(*) FROM file_index WHERE mount_id=?1 AND status IN ('dirty','uploading')")?;
+    ms.conflicts = number(
+        "SELECT COUNT(*) FROM file_index WHERE mount_id=?1 AND (status='conflict' OR name LIKE '%.conflict.%')")?;
+    ms.pinned = number(
+        "SELECT COUNT(*) FROM cache_lru l JOIN file_index f ON l.inode=f.inode WHERE f.mount_id=?1 AND l.pinned=1")?;
 
-    // Cache usage
-    ms.cache_used = conn.query_row(
-        "SELECT COALESCE(SUM(cache_size), 0) FROM file_index WHERE mount_id=?1 AND cache_size IS NOT NULL",
-        rusqlite::params![mount_id],
-        |r| r.get::<_, i64>(0),
-    ).unwrap_or(0) as u64;
-
-    // Syncing count (dirty + uploading)
-    ms.syncing = conn.query_row(
-        "SELECT COUNT(*) FROM file_index WHERE mount_id=?1 AND status IN ('dirty','uploading')",
-        rusqlite::params![mount_id],
-        |r| r.get::<_, i64>(0),
-    ).unwrap_or(0) as u64;
-
-    // Conflict count
-    ms.conflicts = conn.query_row(
-        "SELECT COUNT(*) FROM file_index WHERE mount_id=?1 AND (status='conflict' OR name LIKE '%.conflict.%')",
-        rusqlite::params![mount_id],
-        |r| r.get::<_, i64>(0),
-    ).unwrap_or(0) as u64;
-
-    // Pinned count
-    ms.pinned = conn.query_row(
-        "SELECT COUNT(*) FROM cache_lru l JOIN file_index f ON l.inode=f.inode WHERE f.mount_id=?1 AND l.pinned=1",
-        rusqlite::params![mount_id],
-        |r| r.get::<_, i64>(0),
-    ).unwrap_or(0) as u64;
-
-    // Mount health — written by the daemon's upload queue and FUSE
-    // layer. Absent on a freshly migrated DB that has never had a
-    // failure; treat as healthy (all zero). Reads both directions in
-    // one round-trip.
-    if let Ok((hyd_n, hyd_err, up_n, up_err)) = conn.query_row(
+    // Written by the daemon's upload queue and FUSE layer. No row means
+    // there has never been a failure.
+    let health = conn.query_row(
         "SELECT consecutive_hydration_failures, last_hydration_error,
                 consecutive_upload_failures,    last_upload_error
          FROM mount_health WHERE mount_id = ?1",
         rusqlite::params![mount_id],
-        |r| Ok((
-            r.get::<_, i64>(0)? as u32,
-            r.get::<_, Option<String>>(1)?,
-            r.get::<_, i64>(2)? as u32,
-            r.get::<_, Option<String>>(3)?,
-        )),
-    ) {
-        ms.hydration_failures     = hyd_n;
-        ms.last_hydration_error   = hyd_err;
-        ms.upload_failures        = up_n;
-        ms.last_upload_error      = up_err;
+        |r| Ok((r.get::<_, i64>(0)? as u32, r.get(1)?, r.get::<_, i64>(2)? as u32, r.get(3)?)),
+    ).optional()?;
+    if let Some(h) = health {
+        (ms.hydration_failures, ms.last_hydration_error, ms.upload_failures, ms.last_upload_error) = h;
     }
-
-    ms
+    Ok(())
 }
 
-fn is_fuse_mounted(path: &std::path::Path) -> bool {
-    let Ok(content) = std::fs::read_to_string("/proc/mounts") else { return false };
+fn is_fuse_mounted(path: &std::path::Path) -> Result<bool> {
+    let content = std::fs::read_to_string("/proc/mounts")?;
     let path_str = path.to_string_lossy();
-    content.lines().any(|line| {
+    Ok(content.lines().any(|line| {
         line.contains("fuse") && line.contains(&*path_str)
-    })
+    }))
 }
 
 fn expand_tilde(p: &std::path::Path) -> PathBuf {
@@ -319,6 +301,13 @@ impl ksni::Tray for StratoSyncTray {
                     ..Default::default()
                 }));
             }
+            if let Some(e) = &mount.error {
+                items.push(ksni::MenuItem::Standard(ksni::menu::StandardItem {
+                    label: format!("  status unknown: {}", e.chars().take(80).collect::<String>()),
+                    enabled: false,
+                    ..Default::default()
+                }));
+            }
             if mount.pinned > 0 {
                 items.push(ksni::MenuItem::Standard(ksni::menu::StandardItem {
                     label: format!("  {} pinned", mount.pinned),
@@ -381,6 +370,15 @@ mod tests {
 
     fn mount(name: &str) -> MountStatus {
         MountStatus { name: name.into(), mounted: true, ..Default::default() }
+    }
+
+    #[test]
+    fn unreadable_status_is_not_shown_as_healthy() {
+        let mut m = mount("a");
+        m.error = Some("disk I/O error".into());
+        let g = GlobalStatus { mounts: vec![m] };
+        assert_eq!(g.icon_name(), "dialog-warning");
+        assert!(g.tooltip().contains("can't read"));
     }
 
     #[test]

@@ -109,7 +109,11 @@ fn wipe_partial_hydrations(partial_dir: &Path, stats: &mut ReconcileStats) {
             return;
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => { warn!("reading the cache folder: {e}"); continue; }
+            };
         let path = entry.path();
         let ft = match entry.file_type() {
             Ok(t) => t,
@@ -154,7 +158,11 @@ fn walk_and_remove_orphans(
                 continue;
             }
         };
-        for entry in entries.flatten() {
+        for entry in entries {
+            let entry = match entry {
+                Ok(e) => e,
+                Err(e) => { warn!("reading the cache folder: {e}"); continue; }
+            };
             let path = entry.path();
             // symlink_metadata() so we don't follow symlinks. The cache
             // tree should never contain any, but defence in depth.

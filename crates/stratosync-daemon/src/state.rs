@@ -103,22 +103,30 @@ where
 }
 
 async fn collect_mount_status(m: &MountHandle, mut queue: QueueStatus) -> MountStatus {
+    let mut status_error = None;
+    let mut known = |what: &str, r: anyhow::Result<u64>| r.unwrap_or_else(|e| {
+        tracing::warn!(mount = %m.name, "status: {what}: {e:#}");
+        status_error = Some(format!("{what}: {e:#}"));
+        0
+    });
     let cache = CacheStatus {
-        used_bytes:   m.db.total_cache_bytes(m.mount_id).await.unwrap_or(0),
+        used_bytes:   known("cache size", m.db.total_cache_bytes(m.mount_id).await),
         quota_bytes:  m.quota_bytes,
-        pinned_count: m.db.pinned_count(m.mount_id).await.unwrap_or(0),
+        pinned_count: known("pinned files", m.db.pinned_count(m.mount_id).await),
     };
 
 
     let poller = m.poller_state.read().await.clone();
 
-    let hydration_active = m.db
-        .count_by_status(m.mount_id, SyncStatus::Hydrating).await
-        .unwrap_or(0);
+    let hydration_active = known("downloads", m.db.count_by_status(m.mount_id, SyncStatus::Hydrating).await);
     let hydration_waiters: u64 = m.hydration_waiters.iter()
         .map(|r| r.value().len() as u64)
         .sum();
-    let health = m.db.get_mount_health(m.mount_id).await.unwrap_or_default();
+    let conflicts = known("conflicts", m.db.count_conflicts(m.mount_id).await);
+    let health = m.db.get_mount_health(m.mount_id).await.unwrap_or_else(|e| {
+        known("transfer health", Err(e));
+        Default::default()
+    });
     let hydration = HydrationStatus {
         active:               hydration_active,
         waiters:              hydration_waiters,
@@ -135,13 +143,11 @@ async fn collect_mount_status(m: &MountHandle, mut queue: QueueStatus) -> MountS
     queue.last_error           = health.last_upload_error;
     queue.last_failure_unix    = health.last_upload_failure_unix;
 
-    let conflicts = m.db.count_conflicts(m.mount_id).await.unwrap_or(0);
-
     MountStatus {
         name:       m.name.clone(),
         remote:     m.remote.clone(),
         mount_path: m.mount_path.clone(),
-        cache, queue, poller, hydration, conflicts,
+        cache, queue, poller, hydration, conflicts, status_error,
     }
 }
 

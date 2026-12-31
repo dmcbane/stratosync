@@ -4,6 +4,30 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.24] - 2026-12-31
+
+### Fixed
+
+- **Google Drive: changes made elsewhere never showed up.** Every lookup of a
+  parent folder failed, the error was ignored, and the change was skipped for
+  good. Each mount is now listed in full once after updating, to catch up.
+- **Listing a very large drive always failed** after two minutes, with only a
+  log line to show for it. There is no time limit now while rclone keeps
+  listing. A failure is shown in the dashboard and retried.
+- Changes missed while a change token was expired are no longer lost.
+- An item whose folder isn't known yet no longer appears in the top folder.
+- Names containing `..`, like `wait...what.txt`, are no longer left out.
+- Google documents keep the name rclone gives them (`x.docx`).
+- Google Drive remotes that are a subfolder now follow changes correctly.
+  Shared drives have no change feed here and are listed instead.
+- A folder replaced by one of its own subfolders no longer disappears.
+- **Errors that were ignored are now reported or handled**: database errors
+  while reading status, pins, versions and conflicts; an upload that was not
+  queued because of one; a merge base that could not be saved (which could
+  undo changes in a later merge); unreadable sizes in the config, which now
+  stop the daemon from starting; `cache clear` counting files it could not
+  delete; and the tray showing "idle" when it can't read the status.
+
 ## [0.13.0-beta.23] - 2026-12-31
 
 Many fixes for transfers of many or large files. A new end-to-end test suite

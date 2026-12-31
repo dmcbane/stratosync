@@ -407,7 +407,9 @@ async fn main() -> Result<()> {
     info!("shutdown signal — unmounting");
 
     // Remove the IPC socket so the next startup gets a clean bind.
-    let _ = std::fs::remove_file(&socket_path);
+    if let Err(e) = std::fs::remove_file(&socket_path) {
+        if e.kind() != std::io::ErrorKind::NotFound { warn!("removing the status socket: {e}"); }
+    }
 
     // Stop WebDAV sidecars
     for mut sidecar in sidecars {
@@ -429,7 +431,10 @@ async fn main() -> Result<()> {
         if !unmounted {
             // In use. Detach it, so it is gone once the last user is.
             warn!(path = %path.display(), "mount is busy — detaching it");
-            let _ = std::process::Command::new("fusermount3").arg("-uz").arg(path).status();
+            match std::process::Command::new("fusermount3").arg("-uz").arg(path).status() {
+                Ok(s) if s.success() => {}
+                other => error!(path = %path.display(), "could not unmount: {other:?}"),
+            }
         }
     }
     info!("waiting for FUSE threads");

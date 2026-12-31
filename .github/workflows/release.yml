@@ -65,7 +65,7 @@ jobs:
           mkdir -p "$DIST"
           cp target/${{ matrix.target }}/release/stratosyncd "$DIST/"
           cp target/${{ matrix.target }}/release/stratosync "$DIST/"
-          cp target/${{ matrix.target }}/release/stratosync-tray "$DIST/" 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/stratosync-tray "$DIST/"
           cp contrib/systemd/stratosyncd.service "$DIST/"
           cp contrib/file-managers/nautilus/stratosync_nautilus.py "$DIST/"
           cp contrib/file-managers/common/stratosync_fm_common.py "$DIST/"
@@ -90,11 +90,11 @@ jobs:
 
           cp target/${{ matrix.target }}/release/stratosyncd deb-root/usr/bin/
           cp target/${{ matrix.target }}/release/stratosync deb-root/usr/bin/
-          cp target/${{ matrix.target }}/release/stratosync-tray deb-root/usr/bin/ 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/stratosync-tray deb-root/usr/bin/
           cp contrib/systemd/stratosyncd.service deb-root/usr/lib/systemd/user/
           cp contrib/file-managers/nautilus/stratosync_nautilus.py deb-root/usr/share/nautilus-python/extensions/
           cp contrib/file-managers/common/stratosync_fm_common.py deb-root/usr/share/nautilus-python/extensions/
-          cp contrib/desktop/stratosync-tray.desktop deb-root/usr/share/applications/ 2>/dev/null || true
+          cp contrib/desktop/stratosync-tray.desktop deb-root/usr/share/applications/
 
           cat > deb-root/DEBIAN/control << CTRL
           Package: stratosync
@@ -143,11 +143,11 @@ jobs:
 
           cp target/${{ matrix.target }}/release/stratosyncd "$BROOT/usr/bin/"
           cp target/${{ matrix.target }}/release/stratosync "$BROOT/usr/bin/"
-          cp target/${{ matrix.target }}/release/stratosync-tray "$BROOT/usr/bin/" 2>/dev/null || true
+          cp target/${{ matrix.target }}/release/stratosync-tray "$BROOT/usr/bin/"
           cp contrib/systemd/stratosyncd.service "$BROOT/usr/lib/systemd/user/"
           cp contrib/file-managers/nautilus/stratosync_nautilus.py "$BROOT/usr/share/nautilus-python/extensions/"
           cp contrib/file-managers/common/stratosync_fm_common.py "$BROOT/usr/share/nautilus-python/extensions/"
-          cp contrib/desktop/stratosync-tray.desktop "$BROOT/usr/share/applications/" 2>/dev/null || true
+          cp contrib/desktop/stratosync-tray.desktop "$BROOT/usr/share/applications/"
           cp LICENSE-MIT LICENSE-APACHE "$BROOT/usr/share/licenses/stratosync/"
           cp README.md CHANGELOG.md "$BROOT/usr/share/doc/stratosync/"
 

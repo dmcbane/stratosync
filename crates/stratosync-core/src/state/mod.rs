@@ -20,6 +20,7 @@ pub struct RemoteSnapshot {
     pub etag:   Option<String>,
     pub size:   u64,
     pub status: SyncStatus,
+    pub item_id: Option<String>,
     /// Unix time of our own last change to this row.
     pub local_change_at: i64,
 }
@@ -1016,7 +1017,7 @@ impl StateDb {
             "SELECT COALESCE(pinned, 0) FROM cache_lru WHERE inode = ?1",
             params![inode as i64],
             |r| r.get(0),
-        ).unwrap_or(0);
+        ).optional()?.unwrap_or(0);
         Ok(pinned != 0)
     }
 
@@ -1282,12 +1283,16 @@ impl StateDb {
                     |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, String>(1)?)),
                 ).optional()?;
                 if let Some((holder, holder_kind)) = holder {
+                    // `a/b` can take the place of `a`: get it out of there.
+                    conn.execute("UPDATE file_index SET parent_inode=NULL WHERE inode=?1", params![inode as i64])?;
                     // What it replaced. Only unsaved files in there matter.
                     let rows = subtree(&conn, holder)?;
                     let kept = !delete_rows(&conn, rows)?.iter().any(|r| r.0 == holder);
                     if kept && (kind != FileKind::Directory || holder_kind != kind.as_str()) {
                         // A folder with unsaved files in it: it stays.
-                        delete_rows(&conn, subtree(&conn, inode)?)?;
+                        // If the newcomer has some as well, touch neither.
+                        let rows = subtree(&conn, inode)?;
+                        if !delete_rows(&conn, rows)?.iter().any(|r| r.0 == inode) { return Err(BadChange.into()); }
                         conn.commit()?;
                         return Ok(holder);
                     }
@@ -1295,10 +1300,11 @@ impl StateDb {
                     // Show whatever we just forgot when it is next opened.
                     conn.execute("UPDATE file_index SET dir_listed=NULL WHERE inode=?1", params![inode as i64])?;
                 }
+                conn.execute("UPDATE file_index SET remote_path=?2 WHERE inode=?1", params![inode as i64, remote_path])?;
                 // The cloud reports a renamed folder, not what is inside.
                 move_paths(&conn, mount_id, &current_path, remote_path)?;
             }
-            conn.execute(
+            let updated = conn.execute(
                 "UPDATE file_index SET
                      parent_inode    = ?1,
                      name            = ?2,
@@ -1321,6 +1327,7 @@ impl StateDb {
                     poll_generation as i64, inode as i64,
                 ],
             )?;
+            anyhow::ensure!(updated == 1, "{remote_path}: row {inode} vanished while it was being moved");
             conn.commit()?;
             return Ok(inode);
         }
@@ -1646,7 +1653,8 @@ fn merge_folder(conn: &Connection, from: Inode, into: Inode) -> Result<()> {
 fn move_paths(conn: &Connection, mount_id: u32, old: &str, new: &str) -> Result<()> {
     let inside = conn.prepare(
         "SELECT inode, ?3 || substr(remote_path, length(?2)+1) FROM file_index
-         WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'",
+         WHERE mount_id=?1 AND substr(remote_path,1,length(?2)+1)=?2||'/'
+         ORDER BY length(remote_path)",
     )?.query_map(params![mount_id, old, new], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     for (inode, path) in inside {
@@ -1807,16 +1815,27 @@ fn from_unix(secs: i64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(secs.max(0) as u64)
 }
 
+fn bad_value(col: usize, what: &str, value: &str) -> rusqlite::Error {
+    rusqlite::Error::FromSqlConversionFailure(
+        col, rusqlite::types::Type::Text, format!("unknown {what} {value:?}").into())
+}
+
+/// Guessing a status could throw away unsaved work.
+fn parse_status(s: &str, col: usize) -> rusqlite::Result<SyncStatus> {
+    SyncStatus::from_db_str(s).ok_or_else(|| bad_value(col, "status", s))
+}
+
 fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
     let kind_str: String = r.get(5)?;
     let kind = match kind_str.as_str() {
         "dir"     => FileKind::Directory,
         "symlink" => FileKind::Symlink,
-        _         => FileKind::File,
+        "file"    => FileKind::File,
+        _ => return Err(bad_value(5, "file kind", &kind_str)),
     };
 
     let status_str: String = r.get(9)?;
-    let status = SyncStatus::from_db_str(&status_str).unwrap_or(SyncStatus::Remote);
+    let status = parse_status(&status_str, 9)?;
 
     Ok(FileEntry {
         inode:      r.get::<_, i64>(0)? as u64,
@@ -1860,6 +1879,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0010", include_str!("migrations/0010_file_cache_path_invariant.sql")),
     ("0011", include_str!("migrations/0011_clear_stale_upload_health.sql")),
     ("0012", include_str!("migrations/0012_local_change_at.sql")),
+    ("0013", include_str!("migrations/0013_full_listing_due.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -3148,7 +3168,7 @@ impl StateDb {
     ) -> Result<HashMap<String, RemoteSnapshot>> {
         let conn = self.conn.lock().await;
         let mut stmt = conn.prepare(
-            "SELECT remote_path, inode, etag, size, status, local_change_at
+            "SELECT remote_path, inode, etag, size, status, local_change_at, remote_item_id
              FROM file_index WHERE mount_id = ?1",
         )?;
         let rows = stmt.query_map(params![mount_id], |r| {
@@ -3159,8 +3179,9 @@ impl StateDb {
                     inode:  r.get::<_, i64>(1)? as u64,
                     etag:   r.get(2)?,
                     size:   r.get::<_, i64>(3)? as u64,
-                    status: SyncStatus::from_db_str(&status_str).unwrap_or(SyncStatus::Remote),
+                    status: parse_status(&status_str, 4)?,
                     local_change_at: r.get(5)?,
+                    item_id: r.get(6)?,
                 },
             ))
         })?;
@@ -3261,6 +3282,37 @@ impl StateDb {
 
     /// Get the raw change token string for a mount (e.g. Google Drive pageToken).
     /// Returns `None` if no token has been stored yet.
+    /// Does the whole mount still have to be listed? Stays set until it was.
+    pub async fn full_listing_due(&self, mount_id: u32) -> Result<bool> {
+        let conn = self.conn.lock().await;
+        Ok(conn.query_row("SELECT full_listing_due FROM mounts WHERE id=?1", params![mount_id], |r| r.get(0))?)
+    }
+
+    pub async fn set_full_listing_due(&self, mount_id: u32, due: bool) -> Result<()> {
+        let conn = self.conn.lock().await;
+        conn.execute("UPDATE mounts SET full_listing_due=?2 WHERE id=?1", params![mount_id, due])?;
+        Ok(())
+    }
+
+    /// Record the backend's ids for items already in the index. An id that
+    /// another row holds is left there: the item moved, and the row that
+    /// has the id will follow.
+    pub async fn set_item_ids(&self, mount_id: u32, ids: &[(String, String)]) -> Result<usize> {
+        let mut n = 0;
+        for chunk in ids.chunks(1000) {
+            let mut conn = self.conn.lock().await;
+            let tx = conn.transaction()?;
+            for (path, id) in chunk {
+                n += tx.execute(
+                    "UPDATE OR IGNORE file_index SET remote_item_id=?3
+                     WHERE mount_id=?1 AND remote_path=?2 AND remote_item_id IS NOT ?3",
+                    params![mount_id, path, id])?;
+            }
+            tx.commit()?;
+        }
+        Ok(n)
+    }
+
     pub async fn get_change_token(&self, mount_id: u32) -> Result<Option<String>> {
         let conn = self.conn.lock().await;
         let token: Option<String> = conn.query_row(
@@ -3382,8 +3434,7 @@ impl StateDb {
                     r.get::<_, i64>(2)? as u64,
                 )),
             )?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -3429,8 +3480,7 @@ impl StateDb {
                 source:      VersionSource::from_db_str(&r.get::<_, String>(7)?),
             })
         })?
-        .filter_map(|r| r.ok())
-        .collect();
+        .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
 
@@ -3453,8 +3503,7 @@ impl StateDb {
         )?;
         let stale_hashes: Vec<String> = stmt
             .query_map(params![inode as i64, keep], |r| r.get::<_, String>(0))?
-            .filter_map(|r| r.ok())
-            .collect();
+            .collect::<rusqlite::Result<_>>()?;
         drop(stmt);
 
         if stale_hashes.is_empty() {

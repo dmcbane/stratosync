@@ -305,7 +305,8 @@ impl Hydrator {
         write_ops::blocking(move || {
             // Newer rclone versions add a suffix while downloading.
             let prefix = base.file_name().unwrap_or_default().to_owned();
-            let path = std::fs::read_dir(base.parent().unwrap_or(&base))?.flatten()
+            let entries = std::fs::read_dir(base.parent().unwrap_or(&base))?.collect::<std::io::Result<Vec<_>>>()?;
+            let path = entries.iter()
                 .find(|e| e.file_name().as_bytes().starts_with(prefix.as_bytes()))
                 .map(|e| e.path()).ok_or(std::io::ErrorKind::NotFound)?;
             let file = std::fs::File::open(path)?;
@@ -408,7 +409,9 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
         let meta = tokio::fs::metadata(&cache_path).await.map_err(SyncError::Io)?;
         db.finish_hydration(entry.inode, &cache_path, meta.len(), entry.etag.as_deref()).await?;
         if let Some(old) = row.cache_path.filter(|p| *p != cache_path) {
-            let _ = tokio::fs::remove_file(old).await;
+            if let Err(e) = tokio::fs::remove_file(&old).await {
+                if e.kind() != std::io::ErrorKind::NotFound { warn!(?old, "removing the old local copy: {e}"); }
+            }
         }
         drop(_lock);
 
@@ -416,25 +419,8 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
         let max_size = sync_config.base_max_file_size_bytes().unwrap_or(10 * 1024 * 1024);
         let text_exts = sync_config.text_extensions.clone();
         if BaseStore::is_text_mergeable(&cache_path, meta.len(), max_size, &text_exts) {
-            let bs = Arc::clone(base_store);
-            let cp = cache_path.clone();
-            let db2 = Arc::clone(db);
-            let mount_id = entry.mount_id;
-            let inode = entry.inode;
-            tokio::task::spawn_blocking(move || {
-                match bs.store_base(&cp) {
-                    Ok(hash) => {
-                        // Record the mapping in the DB (fire-and-forget via block_on)
-                        let _ = tokio::runtime::Handle::current().block_on(
-                            db2.set_base_hash(inode, mount_id, &hash, 0)
-                        );
-                        debug!(inode, %hash, "base version captured on hydration");
-                    }
-                    Err(e) => {
-                        warn!(inode, "failed to capture base version: {e}");
-                    }
-                }
-            });
+            tokio::spawn(crate::sync::base::remember(
+                Arc::clone(base_store), Arc::clone(db), entry.mount_id, entry.inode, cache_path.clone()));
         }
 
         debug!(inode = entry.inode, "hydrated");
@@ -476,8 +462,10 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
                     //    item; pruning here means a delta event was
                     //    missed somewhere. Worth investigating —
                     //    log louder.
-                    let had_id = db.get_item_id(entry.inode).await
-                        .ok().flatten();
+                    let had_id = db.get_item_id(entry.inode).await.unwrap_or_else(|e| {
+                        warn!(inode = entry.inode, "reading item id: {e:#}");
+                        None
+                    });
                     if had_id.is_some() {
                         warn!(
                             inode  = entry.inode,
@@ -525,13 +513,8 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
                         "{} (path: {})", orig_msg, entry.remote_path,
                     )))
                 }
-                Err(_) => {
-                    // stat errored for another reason — keep the row,
-                    // surface as transient, let retry handle it.
-                    Err(SyncError::NotFound(format!(
-                        "{} (path: {})", orig_msg, entry.remote_path,
-                    )))
-                }
+                // Can't tell. Saying "not found" would be a guess.
+                Err(e) => Err(e),
             }
         }
         Err(e) => Err(e),
@@ -540,7 +523,7 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
     match &result {
         Ok(()) => {
             if let Err(e) = db.record_hydration_success(entry.mount_id).await {
-                debug!(mount_id = entry.mount_id, "record_hydration_success: {e}");
+                warn!(mount_id = entry.mount_id, "record_hydration_success: {e}");
             }
         }
         Err(err) => {
@@ -561,7 +544,7 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
                 .record_hydration_failure(entry.mount_id, &err.to_string())
                 .await
             {
-                debug!(mount_id = entry.mount_id, "record_hydration_failure: {e}");
+                warn!(mount_id = entry.mount_id, "record_hydration_failure: {e}");
             }
             // Clean up partial download. ENOENT is expected if the download
             // failed before creating the file.
@@ -648,8 +631,9 @@ async fn list_into_db(
     let children = backend.list(&dir.remote_path).await?;
     deleted.extend(db.active_tombstones(mid).await?);
 
+    let mut ids = Vec::new();
     let entries: Vec<_> = children.into_iter().filter_map(|c| {
-        if c.name.contains("..") || c.name.contains('\0') || c.name.contains('/') {
+        if c.name.contains('/') || crate::sync::poller::unsafe_path(&c.name) {
             warn!(name = %c.name, "skipping entry with unsafe filename");
             return None;
         }
@@ -658,9 +642,11 @@ async fn list_into_db(
             return None;
         }
         let kind = if c.is_dir { FileKind::Directory } else { FileKind::File };
+        if let Some(id) = c.item_id { ids.push((path.clone(), id)); }
         Some((c.name, path, kind, c.size, c.mtime, c.etag))
     }).collect();
     db.store_dir_listing(mid, dir, &entries, listed_at).await?;
+    db.set_item_ids(mid, &ids).await?;
     debug!(inode = dir.inode, count = entries.len(), "directory populated");
     Ok(())
 }
@@ -712,7 +698,10 @@ fn spawn_prefetch_small_files(
     }
 
     tokio::spawn(async move {
-        let children = hydrator.db.list_children(mid, parent_inode).await.unwrap_or_default();
+        let children = match hydrator.db.list_children(mid, parent_inode).await {
+            Ok(c) => c,
+            Err(e) => { warn!(parent_inode, "prefetch: {e:#}"); return; }
+        };
         let sem = Arc::new(tokio::sync::Semaphore::new(2));
 
         for child in children {
@@ -764,7 +753,10 @@ fn spawn_prefetch_headers(
     }
 
     tokio::spawn(async move {
-        let children = db.list_children(mid, parent_inode).await.unwrap_or_default();
+        let children = match db.list_children(mid, parent_inode).await {
+            Ok(c) => c,
+            Err(e) => { warn!(parent_inode, "prefetch (headers): {e:#}"); return; }
+        };
 
         for child in children {
             if child.kind != FileKind::File { continue; }
@@ -1201,7 +1193,9 @@ impl Filesystem for StratoFs {
         let (db, backend, ops, mid) = (Arc::clone(&self.db), Arc::clone(&self.backend), Arc::clone(&self.ops), self.mount_id);
         let result = self.rt.block_on(async {
             // A folder nobody has opened yet looks empty here but may not be.
-            if let Ok(Some(dir)) = db.get_by_parent_name(mid, parent, &name_str).await {
+            let dir = db.get_by_parent_name(mid, parent, &name_str).await
+                .map_err(|e| { error!("rmdir: {e:#}"); libc::EIO })?;
+            if let Some(dir) = dir {
                 if dir.kind == FileKind::Directory && dir.dir_listed.is_none() {
                     populate_directory(&db, &backend, &ops, mid, &dir).await
                         .map_err(|e| { error!("rmdir: {e:#}"); libc::EIO })?;

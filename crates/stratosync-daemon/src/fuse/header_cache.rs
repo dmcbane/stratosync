@@ -75,7 +75,7 @@ pub async fn write_header(
     // Make the parent owner-only (in case it didn't exist) — same
     // posture as the existing `.meta/partial` dir.
     use std::os::unix::fs::PermissionsExt;
-    tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await.ok();
+    tokio::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).await?;
 
     let tmp = path.with_extension(format!(
         "tmp.{:x}",

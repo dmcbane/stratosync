@@ -1,6 +1,6 @@
 # Maintainer: Dale McBane <noreply@example.com>
 pkgname=stratosync-git
-pkgver=0.13.0beta.23
+pkgver=0.13.0beta.24
 pkgrel=1
 pkgdesc="Linux cloud sync daemon with on-demand FUSE3 filesystem"
 arch=('x86_64' 'aarch64')

@@ -190,11 +190,12 @@ pub async fn handle_release(
     if let Some((_, entry)) = open_files.remove(&fh) {
         open.closed(entry.inode, entry.writer);
         // If dirty, trigger close-debounce upload
-        if let Ok(Some(fe)) = db.get_by_inode(entry.inode).await {
-            if matches!(fe.status, SyncStatus::Dirty) {
-                queue.enqueue(UploadTrigger::Close { inode: entry.inode }).await;
-            }
-        }
+        let dirty = match db.get_by_inode(entry.inode).await {
+            Ok(fe) => fe.is_some_and(|fe| fe.status == SyncStatus::Dirty),
+            // The queue checks again. Better once too often than never.
+            Err(e) => { error!(inode = entry.inode, "after close: {e:#}"); true }
+        };
+        if dirty { queue.enqueue(UploadTrigger::Close { inode: entry.inode }).await; }
     }
 }
 
@@ -214,7 +215,7 @@ pub async fn handle_create(
     validate_filename(name)?;
 
     let parent_entry = db.get_by_inode(parent).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     let remote_path = join_remote(&parent_entry.remote_path, name);
@@ -249,7 +250,7 @@ pub async fn handle_create(
         status:      SyncStatus::Dirty,
         cache_path:  Some(cache_path.clone()),
         cache_size:  Some(0),
-    }).await.map_err(|_| libc::EIO)?;
+    }).await.map_err(io_error)?;
 
     // No dir invalidation needed — the DB insert above already makes this
     // file visible in list_children. The poller handles remote changes.
@@ -275,7 +276,7 @@ pub async fn handle_mkdir(
     validate_filename(name)?;
 
     let parent_entry = db.get_by_inode(parent).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     let remote_path = join_remote(&parent_entry.remote_path, name);
@@ -300,7 +301,7 @@ pub async fn handle_mkdir(
         status:      SyncStatus::Cached,
         cache_path:  None,
         cache_size:  None,
-    }).await.map_err(|_| libc::EIO)?;
+    }).await.map_err(io_error)?;
 
     // Brand new, so it is known to be empty: no need to ask the cloud.
     db.mark_dir_listed(inode).await.map_err(db_errno("mkdir"))?;
@@ -321,7 +322,7 @@ pub async fn handle_unlink(
     cache_dir: &Path,
 ) -> Result<(), libc::c_int> {
     let entry = db.get_by_parent_name(mount_id, parent, name).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     if entry.kind == FileKind::Directory { return Err(libc::EISDIR); }
@@ -365,13 +366,13 @@ pub async fn handle_rmdir(
     ops:      &RemoteOps,
 ) -> Result<(), libc::c_int> {
     let entry = db.get_by_parent_name(mount_id, parent, name).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     if entry.kind != FileKind::Directory { return Err(libc::ENOTDIR); }
 
     // Check for children — refuse to rmdir non-empty
-    let children = db.list_children(mount_id, entry.inode).await.map_err(|_| libc::EIO)?;
+    let children = db.list_children(mount_id, entry.inode).await.map_err(io_error)?;
     if !children.is_empty() { return Err(libc::ENOTEMPTY); }
 
     ops.push("rmdir", &entry.remote_path, None).await.map_err(db_errno("rmdir"))?;
@@ -395,11 +396,11 @@ pub async fn handle_rename(
     validate_filename(new_name)?;
 
     let entry = db.get_by_parent_name(mount_id, parent, name).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     let new_parent_entry = db.get_by_inode(new_parent).await
-        .map_err(|_| libc::EIO)?
+        .map_err(io_error)?
         .ok_or(libc::ENOENT)?;
 
     let new_remote = join_remote(&new_parent_entry.remote_path, new_name);
@@ -532,6 +533,12 @@ pub fn safe_cache_path(cache_dir: &Path, remote_path: &str) -> Result<PathBuf, l
 /// Returns paths without a leading slash to match rclone's lsjson output.
 /// `join_remote("/", "notes.md")` → `"notes.md"`
 /// `join_remote("Documents", "notes.md")` → `"Documents/notes.md"`
+/// The caller only gets a number, so say here what went wrong.
+fn io_error(e: impl std::fmt::Display) -> libc::c_int {
+    error!("file operation failed: {e:#}");
+    libc::EIO
+}
+
 pub fn join_remote(parent: &str, child: &str) -> String {
     let p = parent.trim_matches('/');
     if p.is_empty() {

@@ -191,7 +191,7 @@ ENDPOLICY
 
 if ! $DRY_RUN; then
     # Check if policy already exists
-    EXISTING_ARN=$(aws iam list-policies --scope Local --query "Policies[?PolicyName=='${POLICY_NAME}'].Arn" --output text 2>/dev/null || true)
+    EXISTING_ARN=$(aws iam list-policies --scope Local --query "Policies[?PolicyName=='${POLICY_NAME}'].Arn" --output text)
     if [[ -n "$EXISTING_ARN" && "$EXISTING_ARN" != "None" ]]; then
         warn "Policy '$POLICY_NAME' already exists ($EXISTING_ARN), skipping creation."
         POLICY_ARN="$EXISTING_ARN"

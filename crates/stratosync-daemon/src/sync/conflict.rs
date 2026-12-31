@@ -126,18 +126,8 @@ pub async fn resolve(
                             ).await?;
 
                             // Update base version to the merged result
-                            let bs = Arc::clone(base_store);
-                            let cp = cache_path.clone();
-                            let db2 = Arc::clone(db);
-                            let mount_id = entry.mount_id;
-                            let inode = entry.inode;
-                            tokio::task::spawn_blocking(move || {
-                                if let Ok(hash) = bs.store_base(&cp) {
-                                    let _ = tokio::runtime::Handle::current().block_on(
-                                        db2.set_base_hash(inode, mount_id, &hash, 0)
-                                    );
-                                }
-                            });
+                            super::base::remember(
+                                Arc::clone(base_store), Arc::clone(db), entry.mount_id, entry.inode, cache_path.clone()).await;
 
                             // Clean up temp file
                             let _ = tokio::fs::remove_file(&remote_tmp).await;

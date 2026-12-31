@@ -105,7 +105,7 @@ pub async fn remote_eq_remote(
         return Ok(false);
     }
 
-    tokio::fs::create_dir_all(work_dir).await.ok();
+    tokio::fs::create_dir_all(work_dir).await?;
     let tmp_a = unique_tmp_in(work_dir, "eq-a");
     let tmp_b = unique_tmp_in(work_dir, "eq-b");
 

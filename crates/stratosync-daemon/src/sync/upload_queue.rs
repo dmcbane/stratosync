@@ -89,15 +89,20 @@ impl UploadQueue {
         }
     }
 
+    /// Not the same as idle: nothing will be uploaded any more.
+    fn stopped() -> QueueStatus {
+        tracing::error!("the upload loop has stopped; restart stratosyncd");
+        QueueStatus { busy: true, ..Default::default() }
+    }
+
     /// Request a live snapshot of queue state (pending count + in-flight
-    /// uploads with start times). Returns a default/empty snapshot if the
-    /// upload loop is dead.
+    /// uploads with start times). Reports busy if the upload loop is dead.
     pub async fn snapshot(&self) -> QueueStatus {
         let (reply, rx) = tokio::sync::oneshot::channel();
         if self.tx.send(UploadTrigger::Snapshot { reply }).await.is_err() {
-            return QueueStatus::default();
+            return Self::stopped();
         }
-        rx.await.unwrap_or_default()
+        rx.await.unwrap_or_else(|_| Self::stopped())
     }
 }
 
@@ -425,7 +430,7 @@ async fn upload_loop(
                             warn!(inode, "failed to record retry: {db_err}");
                         }
                         if let Err(db_err) = db.record_upload_failure(mount_id, &e.to_string()).await {
-                            debug!(mount_id, "record_upload_failure: {db_err}");
+                            warn!(mount_id, "record_upload_failure: {db_err}");
                         }
                         // Tell the user once: right away if it needs them,
                         // otherwise when it has been failing for a while.
@@ -678,23 +683,8 @@ async fn run_upload(
 
     // Snapshot base version for 3-way merge (best-effort)
     if BaseStore::is_text_mergeable(&cache_path, meta.size, max_size, &sync_config.text_extensions) {
-        let bs = Arc::clone(base_store);
-        let cp = cache_path.clone();
-        let db2 = Arc::clone(db);
-        let mid = mount_id;
-        tokio::task::spawn_blocking(move || {
-            match bs.store_base(&cp) {
-                Ok(hash) => {
-                    let _ = tokio::runtime::Handle::current().block_on(
-                        db2.set_base_hash(inode, mid, &hash, 0)
-                    );
-                    debug!(inode, %hash, "base version captured on upload");
-                }
-                Err(e) => {
-                    warn!(inode, "failed to capture base version after upload: {e}");
-                }
-            }
-        });
+        tokio::spawn(super::base::remember(
+            Arc::clone(base_store), Arc::clone(db), mount_id, inode, cache_path.clone()));
     }
 
     info!(inode, path = %entry.remote_path, "upload ok");

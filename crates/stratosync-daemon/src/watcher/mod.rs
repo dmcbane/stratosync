@@ -93,7 +93,10 @@ async fn handle_event(
         let remote_path = match path.strip_prefix(cache_dir) {
             Ok(rel) => match rel.to_str() {
                 Some(s) => s.to_owned(),
-                None    => continue,
+                None    => {
+                    warn!(?path, "not uploaded: the file name is not valid UTF-8");
+                    continue;
+                }
             },
             Err(_) => continue,
         };

@@ -5,12 +5,12 @@
 ///   diffs against the DB snapshot using ETags and a generation counter.
 /// - **Delta (change token)**: uses provider-specific APIs (e.g. Google Drive
 ///   Changes) to fetch only what changed since the last poll.
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::Result;
-use tokio::sync::RwLock;
+use tokio::sync::{Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
 use stratosync_core::{
@@ -20,6 +20,26 @@ use stratosync_core::{
 
 /// How long the cloud may take to list something we just uploaded.
 const JUST_CHANGED_SECS: i64 = 120;
+
+/// How the last listing of the whole mount went.
+#[derive(Default)]
+struct FullListing { not_before: Option<Instant>, error: Option<String> }
+
+/// Would this path lead out of the mount, or not be a valid file name?
+fn is_unsafe(meta: &RemoteMetadata) -> bool {
+    unsafe_path(&meta.path) || meta.name.contains('/')
+}
+
+pub fn unsafe_path(path: &str) -> bool {
+    path.contains('\0') || path.split('/').any(|part| part == ".." || part == ".")
+}
+
+/// Delete our copy of something that is gone in the cloud.
+async fn remove_local_copy(path: &std::path::Path) {
+    if let Err(e) = tokio::fs::remove_file(path).await {
+        if e.kind() != std::io::ErrorKind::NotFound { warn!(?path, "removing local copy: {e}"); }
+    }
+}
 
 pub struct RemotePoller {
     mount_id:      u32,
@@ -38,6 +58,7 @@ pub struct RemotePoller {
     /// Path to the on-disk cache root. Needed so we can drop stale
     /// header-cache files when the poller detects a remote change.
     cache_dir:     std::path::PathBuf,
+    listing:       Mutex<FullListing>,
 }
 
 impl RemotePoller {
@@ -61,6 +82,7 @@ impl RemotePoller {
         Self {
             mount_id, db, backend, poll_interval, state, ignore,
             base_store, version_max_size, version_retention, cache_dir,
+            listing: Default::default(),
         }
     }
 
@@ -101,8 +123,9 @@ impl RemotePoller {
                         current_interval = base_interval;
                         consecutive_failures = 0;
                     }
+                    let problem = self.listing.lock().await.error.clone();
                     self.update_state(
-                        true, None, current_interval, consecutive_failures,
+                        problem, current_interval, consecutive_failures,
                     ).await;
                 }
                 Err(e) => {
@@ -127,7 +150,7 @@ impl RemotePoller {
                         warn!(mount_id = self.mount_id, "poll error: {e}");
                     }
                     self.update_state(
-                        false, Some(format!("{e}")), current_interval, consecutive_failures,
+                        Some(format!("{e:#}")), current_interval, consecutive_failures,
                     ).await;
                 }
             }
@@ -138,7 +161,6 @@ impl RemotePoller {
     /// the dashboard can display it.
     async fn update_state(
         &self,
-        success: bool,
         error: Option<String>,
         interval: Duration,
         failures: u32,
@@ -151,11 +173,32 @@ impl RemotePoller {
         s.next_poll_unix = Some(next);
         s.consecutive_failures = failures;
         s.current_interval_secs = interval.as_secs();
-        if success {
-            s.last_error = None;
-        } else {
-            s.last_error = error;
-        }
+        s.last_error = error;
+    }
+
+    /// List the whole mount if that is due, but not over and over: it can
+    /// take many minutes. Failing is no reason to ignore reported changes
+    /// meanwhile, so it is shown in the status instead.
+    async fn full_listing_if_due(&self) -> Result<()> {
+        if !self.db.full_listing_due(self.mount_id).await? { return Ok(()); }
+        let mut state = self.listing.lock().await;
+        if state.not_before.is_some_and(|t| t > Instant::now()) { return Ok(()); }
+        info!(mount_id = self.mount_id, "listing the whole mount; this can take a while");
+        let wait = match self.poll_once().await {
+            Ok(()) => {
+                self.db.set_full_listing_due(self.mount_id, false).await?;
+                info!(mount_id = self.mount_id, "full listing done");
+                state.error = None;
+                1800
+            }
+            Err(e) => {
+                error!(mount_id = self.mount_id, "full listing failed, will retry; the index may be out of date: {e:#}");
+                state.error = Some(format!("full listing failed, will retry: {e:#}"));
+                300
+            }
+        };
+        state.not_before = Some(Instant::now() + Duration::from_secs(wait));
+        Ok(())
     }
 
     async fn poll_once(&self) -> Result<()> {
@@ -188,14 +231,21 @@ impl RemotePoller {
         // ── Phase 2: Diff remote against DB ──────────────────────────────────
         let mut to_upsert: Vec<&RemoteMetadata> = Vec::new();
         let mut unchanged_inodes: Vec<Inode> = Vec::new();
+        let mut new_ids: Vec<(String, String)> = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         let mut skipped_tombstoned = 0usize;
         let mut skipped_unsafe = 0usize;
         let mut skipped_ignored = 0usize;
 
         for meta in &remote_files {
             // Safety: skip path traversal and null bytes
-            if meta.path.contains("..") || meta.path.contains('\0') || meta.name.contains('/') {
+            if is_unsafe(meta) {
                 skipped_unsafe += 1;
+                continue;
+            }
+            // Google Drive allows several files of one name; show the first.
+            if !seen.insert(meta.path.as_str()) {
+                warn!(path = %meta.path, "several items with this name; showing only one");
                 continue;
             }
 
@@ -235,6 +285,9 @@ impl RemotePoller {
                         && snap.size == meta.size
                     {
                         // Unchanged — just bump the generation
+                        if let Some(id) = meta.item_id.as_ref().filter(|id| snap.item_id.as_ref() != Some(id)) {
+                            new_ids.push((meta.path.clone(), id.clone()));
+                        }
                         unchanged_inodes.push(snap.inode);
                     } else {
                         // Changed — needs upsert
@@ -263,7 +316,8 @@ impl RemotePoller {
                 // single-row fetch is fine — this branch is rare.
                 let entry = match self.db.get_by_inode(snap.inode).await {
                     Ok(Some(e)) => e,
-                    _ => continue,
+                    Ok(None) => continue,
+                    Err(e) => return Err(e),
                 };
                 let Some(cp) = entry.cache_path.as_deref() else { continue };
                 if let Err(e) = super::versioning::capture(
@@ -295,7 +349,16 @@ impl RemotePoller {
             let parent = match meta.path.rfind('/') {
                 Some(idx) => {
                     let parent_path = &meta.path[..idx];
-                    *path_to_inode.get(parent_path).unwrap_or(&FUSE_ROOT_INODE)
+                    match path_to_inode.get(parent_path) {
+                        Some(i) => *i,
+                        // Left out itself, for example by an ignore rule.
+                        None => {
+                            if !self.ignore.is_match(parent_path) {
+                                warn!(path = %meta.path, "left out: its folder is missing from the listing");
+                            }
+                            continue;
+                        }
+                    }
                 }
                 None => FUSE_ROOT_INODE,
             };
@@ -333,23 +396,20 @@ impl RemotePoller {
             for &(inode, ref path, ref cache_path) in &deleted {
                 info!(inode, path = %path, "remote deletion detected");
                 // Clean up local cache file if present
-                if let Some(cp) = cache_path {
-                    let _ = tokio::fs::remove_file(cp).await;
-                }
+                if let Some(cp) = cache_path { remove_local_copy(cp).await; }
                 // And the header file, if any.
                 crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
             }
         }
 
+        // After removing what is gone: an old row may still hold the id.
+        self.db.set_item_ids(self.mount_id, &new_ids).await?;
+
         // Save generation for next poll
         self.db.set_poll_generation(self.mount_id, generation).await?;
 
         // Clean up expired tombstones
-        if let Ok(cleaned) = self.db.cleanup_expired_tombstones().await {
-            if cleaned > 0 {
-                debug!(cleaned, "expired tombstones removed");
-            }
-        }
+        self.db.cleanup_expired_tombstones().await?;
 
         if skipped_unsafe > 0 {
             warn!(skipped_unsafe, "entries skipped due to unsafe paths");
@@ -377,60 +437,37 @@ impl RemotePoller {
         Ok(())
     }
 
+    /// Start following changes from now on. What happened before, only a full
+    /// listing can tell. The token comes first, so that changes made during
+    /// the listing are not missed.
+    async fn restart_change_feed(&self) -> Result<String> {
+        self.db.set_full_listing_due(self.mount_id, true).await?;
+        let start = self.backend.get_start_token().await
+            .map_err(|e| anyhow::anyhow!("get_start_token: {e}"))?;
+        self.db.set_change_token(self.mount_id, &start).await?;
+        self.listing.lock().await.not_before = None;
+        info!(mount_id = self.mount_id, "following changes from now on");
+        Ok(start)
+    }
+
     /// Delta poll: fetch only changes since the last token.
     /// Falls back to full listing on first run or when the token expires.
     async fn poll_once_delta(&self) -> Result<()> {
         debug!(mount_id = self.mount_id, "polling remote (delta mode)");
 
-        let token = self.db.get_change_token(self.mount_id).await?;
-
-        let token = match token {
+        let token = match self.db.get_change_token(self.mount_id).await? {
             Some(t) => t,
-            None => {
-                // No token yet — need initial full listing + start token.
-                // Check if the DB already has entries (from a prior listing
-                // that succeeded before get_start_token failed). If so,
-                // skip the expensive listing and just get the token.
-                let snap = self.db.snapshot_remote_index(self.mount_id).await?;
-                if snap.len() <= 1 {
-                    // Empty or root-only — try a full listing first.
-                    // If the listing fails, proceed anyway: get a start token
-                    // and let delta mode catch up incrementally. The index
-                    // may be incomplete until a full listing succeeds.
-                    info!(mount_id = self.mount_id, "no change token; running initial full listing");
-                    if let Err(e) = self.poll_once().await {
-                        warn!(
-                            mount_id = self.mount_id,
-                            "initial full listing failed ({e}); \
-                             proceeding with delta-only mode — index may be incomplete"
-                        );
-                    }
-                } else {
-                    debug!(
-                        mount_id = self.mount_id,
-                        entries = snap.len(),
-                        "DB already populated; skipping full listing"
-                    );
-                }
-                let start = self.backend.get_start_token().await
-                    .map_err(|e| anyhow::anyhow!("get_start_token: {e}"))?;
-                self.db.set_change_token(self.mount_id, &start).await?;
-                info!(mount_id = self.mount_id, "stored initial change token");
-                return Ok(());
-            }
+            None => self.restart_change_feed().await?,
         };
+        self.full_listing_if_due().await?;
 
         // Fetch changes since the stored token
         let (changes, next_token) = match self.backend.changes_since(&token).await {
             Ok(result) => result,
             Err(SyncError::TokenExpired) => {
                 warn!(mount_id = self.mount_id, "change token expired; falling back to full listing");
-                self.db.clear_change_token(self.mount_id).await?;
-                self.poll_once().await?;
-                let start = self.backend.get_start_token().await
-                    .map_err(|e| anyhow::anyhow!("get_start_token after fallback: {e}"))?;
-                self.db.set_change_token(self.mount_id, &start).await?;
-                return Ok(());
+                self.restart_change_feed().await?;
+                return self.full_listing_if_due().await;
             }
             Err(e) => return Err(anyhow::anyhow!("changes_since: {e}")),
         };
@@ -444,12 +481,6 @@ impl RemotePoller {
         // Load tombstones for filtering
         let tombstones = self.db.active_tombstones(self.mount_id).await?;
 
-        // Load current DB state for parent resolution
-        let db_snapshot = self.db.snapshot_remote_index(self.mount_id).await?;
-        let mut path_to_inode: HashMap<String, Inode> = db_snapshot.iter()
-            .map(|(path, snap)| (path.clone(), snap.inode))
-            .collect();
-
         let mut added = 0usize;
         let mut deleted = 0usize;
         // Changes to paths our own work is still pending on are left out.
@@ -458,8 +489,22 @@ impl RemotePoller {
         let ours = |path: &str| tombstones.iter()
             .any(|t| path.strip_prefix(t.as_str()).is_some_and(|r| r.is_empty() || r.starts_with('/')));
 
-        for change in &changes {
+        let total = changes.len();
+        let mut round = changes;
+        loop {
+        let before = round.len();
+        // Reported before the folder they are in: try again after the rest.
+        let mut waiting: Vec<RemoteMetadata> = Vec::new();
+        let mut relist: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for change in &round {
             match change {
+                RemoteChange::Relist { dir, item_id } => {
+                    relist.entry(dir.clone()).or_default().push(item_id.clone());
+                }
+                RemoteChange::Unresolved { what } => {
+                    warn!(mount_id = self.mount_id, "{what}: can't tell what changed; a full listing will");
+                    self.db.set_full_listing_due(self.mount_id, true).await?;
+                }
                 RemoteChange::Added { meta } | RemoteChange::Modified { meta, .. } => {
                     // Skip conflict namespace
                     if meta.path.starts_with(CONFLICT_PREFIX) {
@@ -472,9 +517,8 @@ impl RemotePoller {
                     }
 
                     // Safety: skip path traversal and null bytes
-                    if meta.path.contains("..") || meta.path.contains('\0')
-                        || meta.name.contains('/')
-                    {
+                    if is_unsafe(meta) {
+                        warn!(path = %meta.path, "skipping entry with unsafe path");
                         continue;
                     }
 
@@ -484,23 +528,28 @@ impl RemotePoller {
                         continue;
                     }
 
+                    let parent = match meta.path.rsplit_once('/') {
+                        None => FUSE_ROOT_INODE,
+                        Some((dir, _)) => match self.db.get_by_remote_path(self.mount_id, dir).await? {
+                            Some(dir) => dir.inode,
+                            None => { waiting.push(meta.clone()); continue; }
+                        },
+                    };
+
                     // Versioning: snapshot pre-replace content if the
                     // existing entry was cached (same logic as full poll).
                     if self.version_retention > 0 {
-                        if let Some(snap) = db_snapshot.get(&meta.path) {
-                            if snap.status == SyncStatus::Cached {
-                                if let Ok(Some(entry)) = self.db.get_by_inode(snap.inode).await {
-                                    if let Some(cp) = entry.cache_path.as_deref() {
-                                        if let Err(e) = super::versioning::capture(
-                                            &self.db, &self.base_store,
-                                            snap.inode, self.mount_id, cp,
-                                            entry.size, entry.etag.as_deref(),
-                                            VersionSource::BeforePoll,
-                                            self.version_max_size, self.version_retention,
-                                        ).await {
-                                            warn!(inode = snap.inode, "version snapshot failed (delta): {e}");
-                                        }
-                                    }
+                        let entry = self.db.get_by_remote_path(self.mount_id, &meta.path).await?;
+                        if let Some(entry) = entry.filter(|e| e.status == SyncStatus::Cached) {
+                            if let Some(cp) = entry.cache_path.as_deref() {
+                                if let Err(e) = super::versioning::capture(
+                                    &self.db, &self.base_store,
+                                    entry.inode, self.mount_id, cp,
+                                    entry.size, entry.etag.as_deref(),
+                                    VersionSource::BeforePoll,
+                                    self.version_max_size, self.version_retention,
+                                ).await {
+                                    warn!(inode = entry.inode, "version snapshot failed (delta): {e}");
                                 }
                             }
                         }
@@ -510,14 +559,6 @@ impl RemotePoller {
                         FileKind::Directory
                     } else {
                         FileKind::File
-                    };
-
-                    let parent = match meta.path.rfind('/') {
-                        Some(idx) => {
-                            let parent_path = &meta.path[..idx];
-                            *path_to_inode.get(parent_path).unwrap_or(&FUSE_ROOT_INODE)
-                        }
-                        None => FUSE_ROOT_INODE,
                     };
 
                     // Use the item-ID-aware upsert so renames update
@@ -546,7 +587,6 @@ impl RemotePoller {
                     // Drop any cached header — content may have changed.
                     crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
 
-                    path_to_inode.insert(meta.path.clone(), inode);
                     added += 1;
                 }
                 RemoteChange::Deleted { path, item_id } => {
@@ -587,15 +627,46 @@ impl RemotePoller {
                     for (inode, path, cache_path) in self.db.remove_remote_tree(row.inode).await? {
                         info!(inode, path = %path, "remote deletion detected (delta)");
                         if let Some(cp) = cache_path {
-                            if let Err(e) = tokio::fs::remove_file(&cp).await {
-                                if e.kind() != std::io::ErrorKind::NotFound { warn!(path = ?cp, "removing local copy: {e}"); }
-                            }
+                            remove_local_copy(&cp).await;
                         }
                         crate::fuse::header_cache::invalidate_header(&self.cache_dir, inode).await;
                         deleted += 1;
                     }
                 }
             }
+        }
+
+        if relist.is_empty() && waiting.len() == before {
+            // Their folder is not in the index. It will be, with everything
+            // in it, once the closest folder we do have is opened.
+            for meta in &waiting {
+                let mut path = meta.path.as_str();
+                while let Some((dir, _)) = path.rsplit_once('/') {
+                    if self.db.get_by_remote_path(self.mount_id, dir).await?.is_some() { break; }
+                    path = dir;
+                }
+                debug!(path = %meta.path, "folder unknown; will list {path:?} when needed");
+                self.db.relist_parent(self.mount_id, path).await?;
+                // It is no longer where we had it.
+                if let Some(row) = self.db.find_deleted_remote(self.mount_id, "", meta.item_id.as_deref()).await? {
+                    for (_, _, cache_path) in self.db.remove_remote_tree(row.inode).await? {
+                        if let Some(cp) = cache_path { remove_local_copy(&cp).await; }
+                    }
+                }
+            }
+            break;
+        }
+        for (dir, ids) in relist {
+            match self.backend.list(&dir).await {
+                Ok(items) => waiting.extend(items.into_iter()
+                    .filter(|m| m.item_id.as_ref().is_some_and(|id| ids.contains(id)))
+                    .map(|m| RemoteMetadata { path: crate::fuse::write_ops::join_remote(&dir, &m.name), ..m })),
+                Err(SyncError::NotFound(_)) => debug!(dir, "folder to list is gone again"),
+                Err(e) => return Err(anyhow::anyhow!("listing {dir:?}: {e}")),
+            }
+        }
+        if waiting.is_empty() { break; }
+        round = waiting.into_iter().map(|meta| RemoteChange::Added { meta }).collect();
         }
 
         if postponed == 0 {
@@ -605,15 +676,11 @@ impl RemotePoller {
         }
 
         // Clean up expired tombstones
-        if let Ok(cleaned) = self.db.cleanup_expired_tombstones().await {
-            if cleaned > 0 {
-                debug!(cleaned, "expired tombstones removed");
-            }
-        }
+        self.db.cleanup_expired_tombstones().await?;
 
         debug!(
             mount_id = self.mount_id,
-            total_changes = changes.len(),
+            total_changes = total,
             added,
             deleted,
             "delta poll complete"
@@ -690,6 +757,8 @@ mod tests {
         backend.seed_file("keep.txt", b"hi");
         backend.seed_file("noisy.log", b"trace");
         backend.seed_file("node_modules/lib.js", b"x");
+        backend.seed_dir("node_modules");
+        backend.seed_dir("src");
         backend.seed_file("src/main.rs", b"fn main(){}");
 
         let p = poller(mid, Arc::clone(&db), backend, ignore);
@@ -851,6 +920,7 @@ mod tests {
         // Pre-seed the DB with the file at its OLD path AND tell the
         // backend that's the current state (so the initial poll
         // converges before our rename test).
+        backend.seed_dir("old-parent");
         backend.seed_file_with_id(
             "old-parent/big.iso", b"contents",
             Some("od-id-iso"),
@@ -860,6 +930,7 @@ mod tests {
         let p = poller(mid, Arc::clone(&db), backend.clone(), Arc::new(GlobSet::empty()));
         p.poll_once().await.unwrap();
         db.set_change_token(mid, "mock-bootstrap").await.unwrap();
+        db.set_full_listing_due(mid, false).await.unwrap();
 
         // Verify the bootstrap state.
         let before = db.get_by_remote_path(mid, "old-parent/big.iso").await
@@ -868,6 +939,7 @@ mod tests {
 
         // Now simulate the rename: backend emits Modified-with-new-path
         // (the bug is that there's no Deleted for the old path).
+        backend.push_change(modified("new-parent", "od-id-dir", true));
         backend.push_change(RemoteChange::Modified {
             old_etag: None,
             meta: RemoteMetadata {
@@ -914,6 +986,7 @@ mod tests {
         let p = poller(mid, Arc::clone(&db), backend.clone(), Arc::new(GlobSet::empty()));
         p.poll_once().await.unwrap();
         db.set_change_token(mid, "mock-bootstrap").await.unwrap();
+        db.set_full_listing_due(mid, false).await.unwrap();
 
         let inode_before = db.get_by_remote_path(mid, "old-name.txt").await
             .unwrap().expect("file indexed").inode;
@@ -977,6 +1050,7 @@ mod tests {
         let (db, mid, backend, ignore) = setup(&[]).await;
         backend.enable_delta();
         db.set_change_token(mid, "t0").await.unwrap();
+        db.set_full_listing_due(mid, false).await.unwrap();
         let p = poller(mid, Arc::clone(&db), backend.clone(), ignore);
         (db, mid, backend, p)
     }
@@ -1115,5 +1189,92 @@ mod tests {
         p.poll_once_delta().await.expect("skip it");
         assert!(db.get_by_remote_path(mid, "later").await.unwrap().is_some());
         assert_ne!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
+    }
+
+    async fn paths(db: &StateDb, mid: u32) -> Vec<String> {
+        let mut v: Vec<_> = db.snapshot_remote_index(mid).await.unwrap().into_keys().filter(|p| p != "/" && !p.is_empty()).collect();
+        v.sort();
+        v
+    }
+
+    /// Never put something in the top folder because its own is unknown.
+    #[tokio::test]
+    async fn delta_child_reported_before_or_without_its_folder() {
+        let (db, mid, backend, p) = delta_setup().await;
+        backend.push_change(modified("a/b/f", "f", false));
+        backend.push_change(modified("a/b", "b", true));
+        backend.push_change(modified("a", "a", true));
+        backend.push_change(modified("moved", "m", false));
+        p.poll_once_delta().await.unwrap();
+        backend.push_change(modified("a/lost/x/moved", "m", false));
+        backend.push_change(modified("a/lost/x/g", "g", false));
+        backend.push_change(modified("wait...what.txt", "w", false));
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(paths(&db, mid).await, ["a", "a/b", "a/b/f", "wait...what.txt"]);
+        let a = db.get_by_remote_path(mid, "a").await.unwrap().unwrap();
+        assert!(a.dir_listed.is_none(), "must be listed when opened, to find a/lost");
+        assert_ne!(db.get_change_token(mid).await.unwrap().as_deref(), Some("t0"));
+    }
+
+    /// A Google document's name for us is only known from a listing.
+    #[tokio::test]
+    async fn delta_relist_takes_the_name_from_the_listing() {
+        let (db, mid, backend, p) = delta_setup().await;
+        backend.seed_file_with_id("Letter.docx", b"", Some("doc-id"));
+        backend.seed_file("other", b"x");
+        backend.push_change(RemoteChange::Relist { dir: "/".into(), item_id: "doc-id".into() });
+        backend.push_change(RemoteChange::Relist { dir: "/".into(), item_id: "hidden".into() });
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(paths(&db, mid).await, ["Letter.docx"]);
+    }
+
+    /// A failed full listing stays due and visible; changes still arrive.
+    #[tokio::test]
+    async fn full_listing_stays_due_until_it_succeeds() {
+        let (db, mid, backend, p) = delta_setup().await;
+        db.set_full_listing_due(mid, true).await.unwrap();
+        backend.seed_file("missed", b"x");
+        backend.fail_on("/");
+        backend.push_change(modified("new", "n", false));
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(paths(&db, mid).await, ["new"]);
+        assert!(db.full_listing_due(mid).await.unwrap());
+        assert!(p.listing.lock().await.error.is_some());
+
+        backend.clear_failures();
+        backend.seed_file_with_id("new", b"x", Some("n"));
+        p.listing.lock().await.not_before = None;
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(paths(&db, mid).await, ["missed", "new"]);
+        assert!(!db.full_listing_due(mid).await.unwrap());
+        assert!(p.listing.lock().await.error.is_none());
+        // Ids of rows that were already there and unchanged.
+        db.set_item_ids(mid, &[("new".into(), "other".into())]).await.unwrap();
+        db.set_full_listing_due(mid, true).await.unwrap();
+        p.listing.lock().await.not_before = None;
+        p.poll_once_delta().await.unwrap();
+        assert_eq!(db.get_item_id(db.get_by_remote_path(mid, "new").await.unwrap().unwrap().inode).await.unwrap().as_deref(), Some("n"));
+    }
+
+    /// `a/b` moved onto `a`: the item must not vanish with what it replaces.
+    #[tokio::test]
+    async fn delta_folder_takes_the_place_of_the_folder_it_was_in() {
+        for (status, want) in [(SyncStatus::Cached, vec!["a", "a/b", "a/b/x", "a/f"]),
+                               (SyncStatus::Dirty, vec!["a", "a/b", "a/b/x", "a/f", "a/mine"])] {
+            let (db, mid, backend, p) = delta_setup().await;
+            for (path, id) in [("a", "A"), ("a/b", "B"), ("a/b/b", "BB")] { backend.push_change(modified(path, id, true)); }
+            backend.push_change(modified("a/b/f", "F", false));
+            backend.push_change(modified("a/b/b/x", "X", false));
+            p.poll_once_delta().await.unwrap();
+            let a = db.get_by_remote_path(mid, "a").await.unwrap().unwrap().inode;
+            db.insert_file(&new_row(mid, a, "a/mine", FileKind::File, status)).await.unwrap();
+            let b = db.get_by_remote_path(mid, "a/b").await.unwrap().unwrap().inode;
+
+            backend.push_change(modified("a", "B", true));
+            p.poll_once_delta().await.unwrap();
+            assert_eq!(paths(&db, mid).await, want, "{status:?}");
+            let a = db.get_by_remote_path(mid, "a").await.unwrap().unwrap();
+            assert_eq!((a.inode, a.parent), (b, FUSE_ROOT_INODE));
+        }
     }
 }

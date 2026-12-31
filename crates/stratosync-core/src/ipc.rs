@@ -30,6 +30,9 @@ pub struct MountStatus {
     pub poller:     PollerStatus,
     pub hydration:  HydrationStatus,
     pub conflicts:  u64,
+    /// Some of these numbers could not be read, so don't trust the zeros.
+    #[serde(default)]
+    pub status_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -206,6 +209,7 @@ mod tests {
             pid: 4242,
             uptime_secs: 3600,
             mounts: vec![MountStatus {
+                status_error: None,
                 name:       "gdrive".into(),
                 remote:     "gdrive:".into(),
                 mount_path: "/home/user/stratosync/Google".into(),

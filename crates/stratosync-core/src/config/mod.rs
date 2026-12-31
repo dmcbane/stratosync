@@ -201,6 +201,16 @@ impl Default for SyncConfig {
 }
 
 impl SyncConfig {
+    /// Report sizes that can't be read. Called when the config is loaded;
+    /// the getters below can then rely on them.
+    pub fn check_sizes(&self) -> anyhow::Result<()> {
+        for (key, value) in [("base_max_file_size", &self.base_max_file_size), ("prefetch_threshold", &self.prefetch_threshold),
+                             ("header_prefetch_size", &self.header_prefetch_size), ("auto_hydrate_max_size", &self.auto_hydrate_max_size)] {
+            if value.is_empty() && key != "base_max_file_size" { continue; }
+            parse_size(value).map_err(|e| e.context(format!("config: {key} = {value:?}")))?;
+        }
+        Ok(())
+    }
     pub fn upload_debounce(&self)       -> Duration { Duration::from_millis(self.upload_debounce_ms)       }
     pub fn upload_close_debounce(&self) -> Duration { Duration::from_millis(self.upload_close_debounce_ms) }
     pub fn base_max_file_size_bytes(&self) -> anyhow::Result<u64> { parse_size(&self.base_max_file_size) }
@@ -691,5 +701,15 @@ mod tests {
     fn neither_field_means_no_window() {
         let m = baseline_mount();
         assert!(m.parse_window().unwrap().is_none());
+    }
+
+    #[test]
+    fn unreadable_sizes_are_reported() {
+        let mut c = SyncConfig::default();
+        c.check_sizes().unwrap();
+        c.header_prefetch_size = String::new();
+        c.check_sizes().unwrap();
+        c.prefetch_threshold = "1 MiBB".into();
+        assert!(c.check_sizes().unwrap_err().to_string().contains("prefetch_threshold"));
     }
 }

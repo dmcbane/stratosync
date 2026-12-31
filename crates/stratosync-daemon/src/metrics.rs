@@ -260,6 +260,7 @@ mod tests {
             pid: 4242,
             uptime_secs: 3600,
             mounts: vec![MountStatus {
+                status_error: None,
                 name:       "gdrive".into(),
                 remote:     "gdrive:/".into(),
                 mount_path: "/home/u/Drive".into(),

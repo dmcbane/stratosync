@@ -2,6 +2,7 @@ pub mod conflict;
 pub mod notification;
 pub mod open_table;
 pub mod poller;
+pub mod base;
 pub mod remote_ops;
 pub mod upload_queue;
 pub mod versioning;

@@ -49,7 +49,7 @@ def _read_xattr(path: str, name: bytes) -> Optional[str]:
     try:
         import xattr  # type: ignore
         return xattr.getxattr(path, name.decode()).decode("utf-8")
-    except Exception:
+    except (ImportError, OSError):
         return None
 
 
