@@ -13,6 +13,10 @@ use tracing::{debug, info};
 
 use crate::types::{FileEntry, FileKind, Inode, SyncStatus, FUSE_ROOT_INODE};
 
+mod conflicts;
+pub use conflicts::{original_name, Conflict, DETACHED_SECS};
+use conflicts::WAITING;
+
 /// Lightweight snapshot of a file_index row for in-memory diffing.
 #[derive(Debug, Clone)]
 pub struct RemoteSnapshot {
@@ -151,9 +155,11 @@ impl StateDb {
         Ok(FUSE_ROOT_INODE)
     }
 
-    /// Insert a new file entry. Returns the new inode.
+    /// Insert a new file entry. Returns the new inode. A new local file at the
+    /// name of a waiting conflict takes that over (status `conflict`).
     pub async fn insert_file(&self, entry: &NewFileEntry) -> Result<Inode> {
-        let conn = self.conn.lock().await;
+        let mut conn = self.conn.lock().await;
+        let conn = conn.transaction()?;
         conn.execute(
             "INSERT INTO file_index
                (mount_id, parent_inode, name, remote_path, kind, size, mtime,
@@ -173,7 +179,10 @@ impl StateDb {
                 entry.cache_size.map(|s| s as i64),
             ],
         )?;
-        Ok(conn.last_insert_rowid() as u64)
+        let inode = conn.last_insert_rowid() as u64;
+        if entry.status == SyncStatus::Dirty { conflicts::adopt(&conn, inode)?; }
+        conn.commit()?;
+        Ok(inode)
     }
 
     /// Batch upsert children of a directory in a single transaction.
@@ -375,12 +384,15 @@ impl StateDb {
     }
 
     /// Mark a file as dirty and update its size (for getattr accuracy after writes).
+    /// One that waits for a decision keeps waiting.
     pub async fn set_dirty_size(&self, inode: Inode, size: u64) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE file_index SET status='dirty', size=?1, cache_size=?1 WHERE inode=?2",
+            &format!("UPDATE file_index SET status=CASE WHEN {WAITING} THEN status ELSE 'dirty' END,
+                                   size=?1, cache_size=?1 WHERE inode=?2"),
             params![size as i64, inode as i64],
         )?;
+        conflicts::count_edit(&conn, inode)?;
         Ok(())
     }
 
@@ -396,11 +408,12 @@ impl StateDb {
     ) -> Result<()> {
         let conn = self.conn.lock().await;
         conn.execute(
-            "UPDATE file_index
-             SET status='dirty', size=?1, cache_size=?1, cache_path=?2
-             WHERE inode=?3",
+            &format!("UPDATE file_index
+             SET status=CASE WHEN {WAITING} THEN status ELSE 'dirty' END, size=?1, cache_size=?1, cache_path=?2
+             WHERE inode=?3"),
             params![size as i64, cache_path.to_string_lossy(), inode as i64],
         )?;
+        conflicts::count_edit(&conn, inode)?;
         Ok(())
     }
 
@@ -461,7 +474,7 @@ impl StateDb {
                  cache_size = CASE WHEN status='dirty' THEN cache_size ELSE ?1 END,
                  size       = CASE WHEN status='dirty' THEN size       ELSE ?4 END,
                  status     = CASE WHEN status='dirty' THEN status     ELSE 'cached' END
-             WHERE inode = ?5",
+             WHERE inode = ?5 AND status != 'conflict'",
             params![cache_size as i64, etag, to_unix(mtime), size as i64, inode as i64],
         )?;
         conn.execute(
@@ -471,9 +484,10 @@ impl StateDb {
             params![inode as i64],
         )?;
         let dirty = conn.query_row(
-            "SELECT status='dirty' FROM file_index WHERE inode=?1",
+            "SELECT status IN ('dirty','conflict') FROM file_index WHERE inode=?1",
             params![inode as i64], |r| r.get(0),
         ).optional()?.unwrap_or(false);
+        if !dirty { conflicts::close_uploaded(&conn, inode)?; }
         Ok(!dirty)
     }
 
@@ -1256,6 +1270,20 @@ impl StateDb {
             None => None,
         };
 
+        // The cloud version of a waiting conflict moved. Ours stays, with
+        // nothing in the cloud; theirs is shown where it is now.
+        let existing_inode_by_id = match existing_inode_by_id {
+            Some((inode, path)) if path != remote_path && conn.query_row(
+                &format!("SELECT {WAITING} FROM file_index WHERE inode=?1"),
+                params![inode as i64], |r| r.get(0))? =>
+            {
+                conn.execute("UPDATE file_index SET remote_item_id=NULL WHERE inode=?1", params![inode as i64])?;
+                conn.execute("UPDATE conflicts SET recheck=1 WHERE inode=?1", params![inode as i64])?;
+                None
+            }
+            other => other,
+        };
+
         if let Some((inode, current_path)) = existing_inode_by_id {
             if current_path != remote_path {
                 // Someone renamed it onto a path where we have unsaved
@@ -1273,6 +1301,7 @@ impl StateDb {
                            AND NOT EXISTS (SELECT 1 FROM file_index c WHERE c.parent_inode=?1)",
                         params![inode as i64],
                     )?;
+                    conflicts::cloud_reported(&conn, ours, etag, size, mtime)?;
                     conn.commit()?;
                     return Ok(ours);
                 }
@@ -1328,6 +1357,7 @@ impl StateDb {
                 ],
             )?;
             anyhow::ensure!(updated == 1, "{remote_path}: row {inode} vanished while it was being moved");
+            conflicts::cloud_reported(&conn, inode, etag, size, mtime)?;
             conn.commit()?;
             return Ok(inode);
         }
@@ -1368,6 +1398,7 @@ impl StateDb {
             params![mount_id, remote_path],
             |r| r.get::<_, i64>(0),
         ).map(|i| i as u64)?;
+        conflicts::cloud_reported(&conn, inode, etag, size, mtime)?;
         conn.commit()?;
 
         Ok(inode)
@@ -1882,6 +1913,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0013", include_str!("migrations/0013_full_listing_due.sql")),
     ("0014", include_str!("migrations/0014_repair_paths.sql")),
     ("0015", include_str!("migrations/0015_item_id_prefix.sql")),
+    ("0016", include_str!("migrations/0016_conflicts.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -3121,6 +3153,7 @@ impl StateDb {
         Ok(etag.flatten())
     }
 
+    /// A file that gets the name of a waiting conflict takes that over.
     pub async fn rename_entry(
         &self,
         inode:      Inode,
@@ -3129,7 +3162,8 @@ impl StateDb {
         new_remote: &str,
         new_cache_path: Option<&std::path::Path>,
     ) -> Result<()> {
-        let conn = self.conn.lock().await;
+        let mut conn = self.conn.lock().await;
+        let conn = conn.transaction()?;
         conn.execute(
             "UPDATE file_index SET parent_inode=?1, name=?2, remote_path=?3, cache_path=?4,
                                    local_change_at=unixepoch()
@@ -3140,6 +3174,8 @@ impl StateDb {
                 inode as i64,
             ],
         )?;
+        conflicts::adopt(&conn, inode)?;
+        conn.commit()?;
         Ok(())
     }
 
@@ -3213,7 +3249,10 @@ impl StateDb {
              UNION SELECT remote_path FROM sync_queue
              WHERE mount_id = ?1 AND op IN ('delete','rmdir','rename')
              UNION SELECT remote_dest FROM sync_queue
-             WHERE mount_id = ?1 AND op = 'rename' AND remote_dest IS NOT NULL",
+             WHERE mount_id = ?1 AND op = 'rename' AND remote_dest IS NOT NULL
+             UNION SELECT CASE WHEN p.remote_path='/' THEN c.name ELSE p.remote_path || '/' || c.name END
+             FROM conflicts c JOIN file_index p ON p.inode=c.parent_inode
+             WHERE c.mount_id = ?1 AND c.inode IS NULL",
         )?;
         let paths = stmt.query_map(params![mount_id], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -3315,6 +3354,12 @@ impl StateDb {
     ) -> Result<Vec<(Inode, String, Option<PathBuf>)>> {
         let ops = self.pending_remote_ops(mount_id, usize::MAX >> 1).await?;
         let mut conn = self.conn.lock().await;
+        // Not in the listing: the cloud version of a conflict may be gone.
+        conn.execute(
+            "UPDATE conflicts SET recheck=1 WHERE NOT remote_gone AND inode IN (SELECT inode FROM file_index
+               WHERE mount_id=?1 AND status='conflict' AND poll_generation < ?2 AND local_change_at < ?3)",
+            params![mount_id, generation as i64, listing_started],
+        )?;
         let rows = {
             let mut stmt = conn.prepare(
                 "SELECT inode, parent_inode, remote_path, cache_path,
@@ -3491,7 +3536,7 @@ impl StateDb {
              FROM base_versions b
              JOIN file_index f ON f.inode = b.inode AND f.mount_id = b.mount_id
              WHERE b.mount_id = ?1
-               AND f.status NOT IN ('dirty', 'uploading')
+               AND f.status NOT IN ('dirty', 'uploading', 'conflict')
                AND b.updated_at < unixepoch() - (?2 * 86400)
              ORDER BY b.updated_at ASC
              LIMIT ?3",
@@ -3646,6 +3691,9 @@ impl StateDb {
     pub async fn remove_remote_tree(&self, inode: Inode) -> Result<Vec<RemovedRow>> {
         let mut conn = self.conn.lock().await;
         let rows = subtree(&conn, inode)?;
+        for r in rows.iter().filter(|r| r.keep) {
+            conn.execute("UPDATE conflicts SET recheck=1 WHERE inode=?1", params![r.inode as i64])?;
+        }
         delete_unless_needed(&mut conn, rows)
     }
 

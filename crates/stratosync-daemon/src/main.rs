@@ -21,7 +21,7 @@ use dashmap::DashMap;
 use stratosync_core::{
     backend::RcloneBackend,
     base_store::BaseStore,
-    config::{default_data_dir, default_runtime_socket, Config},
+    config::{default_data_dir, Config},
     state::StateDb,
     Backend,
 };
@@ -224,6 +224,9 @@ async fn main() -> Result<()> {
                 "reset_stuck_dirty_files_without_cache_path failed: {e}"),
         }
 
+        // After a crash in the middle of a rename, before anything uploads.
+        db.readopt_detached(mount_id).await?;
+
         // Re-queue any dirty/uploading files from prior run.
         // `get_pending_uploads` already restricts to kind='file'.
         let pending = db.get_pending_uploads(mount_id).await?;
@@ -291,7 +294,15 @@ async fn main() -> Result<()> {
         );
         let kernel = fuse::KernelCache::default();
         let kernel_c = kernel.clone();
-        let poller = poller.on_stale(Arc::new(move |stale| kernel_c.forget(stale)));
+        let forget: sync::poller::Forget = Arc::new(move |stale| kernel_c.forget(stale));
+        let poller = poller.on_stale(Arc::clone(&forget));
+        let decisions = Arc::new(sync::Decisions {
+            mount_id, db: Arc::clone(&db), backend: Arc::clone(&backend),
+            base_store: Arc::clone(&base_store), sync_config: Arc::clone(&sync_config),
+            ops: Arc::clone(&remote_ops), open: Arc::clone(&open_table), queue: Arc::clone(&upload_queue),
+            cache_dir: cache_dir.clone(), version_retention: mount_cfg.version_retention, forget,
+        });
+        tokio::spawn(Arc::clone(&decisions).run());
         let poller_state = poller.state_handle();
         let poller_mount = mount_cfg.name.clone();
         tokio::spawn(async move {
@@ -318,6 +329,7 @@ async fn main() -> Result<()> {
             poller_state,
             hydration_waiters: Arc::clone(&hydration_waiters),
             hydration_tracker: hydration_tracker.clone(),
+            decisions,
         });
 
         // FUSE mount (blocking thread)
@@ -377,7 +389,7 @@ async fn main() -> Result<()> {
 
     // Dashboard IPC server — serves DaemonStatus over a Unix socket so
     // the `stratosync dashboard` CLI can visualize what's happening.
-    let socket_path = cfg.daemon.socket.clone().unwrap_or_else(default_runtime_socket);
+    let socket_path = cfg.daemon.socket_path();
     let daemon_state = Arc::new(DaemonState::new(mount_handles));
     let server_socket = socket_path.clone();
     let server_state = Arc::clone(&daemon_state);

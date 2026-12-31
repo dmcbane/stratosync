@@ -11,7 +11,7 @@ use std::time::Duration;
 use anyhow::{bail, Context, Result};
 use bytesize::ByteSize;
 use stratosync_core::{
-    config::{default_data_dir, default_runtime_socket, MountConfig},
+    config::{default_data_dir, MountConfig},
     state::{CacheClearReport, StateDb},
 };
 use tokio::io::AsyncWriteExt;
@@ -46,7 +46,7 @@ pub async fn clear(
         bail!("no mounts to clear (config has none enabled)");
     }
 
-    if daemon_is_running().await {
+    if daemon_is_running(&cfg.daemon.socket_path()).await {
         if force {
             eprintln!("warning: daemon is running — proceeding because --force was given.");
             eprintln!("         in-flight hydrations / writes may misbehave until restart.");
@@ -188,9 +188,8 @@ fn wipe_cache_dir(cache_dir: &Path) -> Result<u64> {
 /// Probe the daemon's IPC socket to decide whether the daemon is up.
 /// A successful connect (regardless of the response) means a process is
 /// listening on the socket — that's our "running" signal.
-async fn daemon_is_running() -> bool {
-    let sock = default_runtime_socket();
-    match timeout(Duration::from_millis(500), UnixStream::connect(&sock)).await {
+async fn daemon_is_running(sock: &Path) -> bool {
+    match timeout(Duration::from_millis(500), UnixStream::connect(sock)).await {
         Ok(Ok(mut s)) => {
             let _ = s.shutdown().await;
             true

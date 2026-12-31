@@ -2,7 +2,7 @@
 //! dashboard (consumer).
 //!
 //! The daemon listens on a Unix domain socket and serves one JSON-line
-//! request/response per connection. Phase 1 supports a single op:
+//! request/response per connection. Ops: "resolve" (see `ResolveRequest`) and
 //!
 //! ```text
 //! → {"op":"status"}\n
@@ -197,7 +197,27 @@ impl IpcResponse {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcRequest {
     pub op: String,
+    /// For "resolve".
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolve: Option<ResolveRequest>,
 }
+
+/// The user's choice about a file changed both here and in the cloud.
+/// The answer's data is a sentence for the user.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ResolveRequest {
+    pub mount: String,
+    /// Path inside the mount, without a leading slash.
+    pub path:  String,
+    pub keep:  Keep,
+    /// Etag of the cloud version the choice is about, if the caller knows it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shown: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Keep { Mine, Cloud, Both }
 
 #[cfg(test)]
 mod tests {

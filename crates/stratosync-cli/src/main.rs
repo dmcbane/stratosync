@@ -7,6 +7,8 @@ use tracing_subscriber::EnvFilter;
 mod commands;
 mod completions;
 mod config_io;
+mod ipc_client;
+use stratosync_core::ipc::Keep;
 
 #[derive(Parser)]
 #[command(name = "stratosync",
@@ -157,22 +159,33 @@ enum VersionsAction {
 
 #[derive(Subcommand)]
 enum ConflictAction {
-    /// Upload local version, discard remote conflict file
+    /// Choose which version to keep. The running daemon does the work.
+    Resolve {
+        #[arg(add = ArgValueCompleter::new(completions::complete_conflict_path),
+              required_unless_present = "all")]
+        path: Option<PathBuf>,
+        /// Every file waiting for a decision; only with `--keep both`
+        #[arg(long, conflicts_with = "path")]
+        all: bool,
+        #[arg(long)]
+        keep: KeepArg,
+    },
+    /// Short for `resolve PATH --keep mine`
     KeepLocal {
         #[arg(add = ArgValueCompleter::new(completions::complete_conflict_path))]
         path: PathBuf,
     },
-    /// Download remote version, discard local changes
+    /// Short for `resolve PATH --keep cloud`
     KeepRemote {
         #[arg(add = ArgValueCompleter::new(completions::complete_conflict_path))]
         path: PathBuf,
     },
-    /// Attempt 3-way merge using base version
+    /// Combine both versions of a text file, if the edits don't overlap
     Merge {
         #[arg(add = ArgValueCompleter::new(completions::complete_conflict_path))]
         path: PathBuf,
     },
-    /// Show unified diff between local and remote versions
+    /// Show the differences between your version and the cloud version
     Diff {
         #[arg(add = ArgValueCompleter::new(completions::complete_conflict_path))]
         path: PathBuf,
@@ -183,6 +196,22 @@ enum ConflictAction {
         #[arg(long)]
         dry_run: bool,
     },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum KeepArg {
+    /// Your version replaces the one in the cloud
+    Mine,
+    /// The cloud version replaces yours
+    Cloud,
+    /// The cloud version keeps the name; yours becomes a copy next to it
+    Both,
+}
+
+impl From<KeepArg> for Keep {
+    fn from(k: KeepArg) -> Self {
+        match k { KeepArg::Mine => Keep::Mine, KeepArg::Cloud => Keep::Cloud, KeepArg::Both => Keep::Both }
+    }
 }
 
 #[tokio::main]
@@ -224,10 +253,14 @@ async fn main() -> Result<()> {
         }
         Command::Conflicts { action } => match action {
             None => commands::conflicts::list(&config_path).await?,
+            Some(ConflictAction::Resolve { path: Some(path), keep, .. }) =>
+                commands::conflicts::resolve(&config_path, &path, keep.into()).await?,
+            Some(ConflictAction::Resolve { path: None, keep, .. }) =>
+                commands::conflicts::resolve_all(&config_path, keep.into()).await?,
             Some(ConflictAction::KeepLocal { path }) =>
-                commands::conflicts::keep_local(&config_path, &path).await?,
+                commands::conflicts::resolve(&config_path, &path, Keep::Mine).await?,
             Some(ConflictAction::KeepRemote { path }) =>
-                commands::conflicts::keep_remote(&config_path, &path).await?,
+                commands::conflicts::resolve(&config_path, &path, Keep::Cloud).await?,
             Some(ConflictAction::Merge { path }) =>
                 commands::conflicts::merge(&config_path, &path).await?,
             Some(ConflictAction::Diff { path }) =>

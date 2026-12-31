@@ -164,7 +164,12 @@ fn entry_to_attr(e: &FileEntry) -> FileAttr {
         FileKind::Symlink   => FileType::Symlink,
         FileKind::File      => FileType::RegularFile,
     };
-    let size = if e.kind == FileKind::File { e.cache_size.unwrap_or(e.size) } else { e.size };
+    // The local size counts only while the local content does: an outdated
+    // copy must not cut off (or pad) the newer version in the cloud.
+    let size = match e.cache_size {
+        Some(local) if e.kind == FileKind::File && e.status.has_local_data() => local,
+        _ => e.size,
+    };
     let mtime = e.mtime;
     FileAttr {
         ino: e.inode, size, blocks: size.div_ceil(512),
@@ -1832,5 +1837,26 @@ mod statfs_tests {
         let err = host_statfs(Path::new("/definitely/does/not/exist/xyzzy"))
             .expect_err("statvfs on a missing path must error");
         assert_eq!(err.raw_os_error(), Some(libc::ENOENT));
+    }
+}
+
+#[cfg(test)]
+mod size_tests {
+    use super::*;
+
+    /// A newer, longer version in the cloud was cut off at the size of the
+    /// outdated local copy.
+    #[tokio::test]
+    async fn an_outdated_copy_does_not_decide_the_size() {
+        let db = Arc::new(StateDb::in_memory().unwrap());
+        db.migrate().await.unwrap();
+        let mid = db.upsert_mount("t", "mock:/", "/mnt/t", "/c", 1 << 30, 60).await.unwrap();
+        ensure_root(&db, mid).await.unwrap();
+        let entry = |size, etag| db.upsert_remote_file(mid, 1, "a", "a", FileKind::File, size, SystemTime::UNIX_EPOCH, Some(etag));
+        let inode = entry(5, "old").await.unwrap();
+        db.set_cached(inode, std::path::Path::new("/c/a"), 5, Some("old"), SystemTime::UNIX_EPOCH, 5).await.unwrap();
+        entry(900, "newer").await.unwrap();
+        let e = db.get_by_inode(inode).await.unwrap().unwrap();
+        assert_eq!((e.status, entry_to_attr(&e).size), (SyncStatus::Stale, 900));
     }
 }

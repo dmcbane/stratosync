@@ -3,6 +3,8 @@
 //! Protocol: line-delimited JSON, one request per connection.
 //!     → {"op":"status"}\n
 //!     ← {"ok":true,"data":{...DaemonStatus...}}\n
+//!     → {"op":"resolve","resolve":{"mount":"gdrive","path":"a.txt","keep":"mine"}}\n
+//!     ← {"ok":true,"data":"Uploading your version of 'a.txt'."}\n
 //! Any unknown op returns `{"ok":false,"error":"..."}`.
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
@@ -99,6 +101,19 @@ async fn dispatch(req: &IpcRequest, state: &DaemonState) -> IpcResponse {
                 Err(e) => IpcResponse::err(format!("serialize: {e}")),
             }
         }
+        "resolve" => {
+            let Some(r) = &req.resolve else { return IpcResponse::err("resolve: details missing") };
+            let Some(m) = state.mounts.iter().find(|m| m.name == r.mount) else {
+                return IpcResponse::err(format!("no mount named '{}'", r.mount));
+            };
+            match m.decisions.resolve(&r.path, r.keep, r.shown.as_deref()).await {
+                Ok(done) => IpcResponse::ok(done.into()),
+                Err(e) => {
+                    warn!(mount = %r.mount, path = %r.path, keep = ?r.keep, "choice not carried out: {e:#}");
+                    IpcResponse::err(format!("{e:#}"))
+                }
+            }
+        }
         other => IpcResponse::err(format!("unknown op: {other}")),
     }
 }
@@ -165,7 +180,14 @@ mod tests {
             ..Default::default()
         }));
 
+        let ops = crate::sync::RemoteOps::new(mount_id, Arc::clone(&db), Arc::clone(&backend));
+        let decisions = Arc::new(crate::sync::Decisions {
+            mount_id, db: Arc::clone(&db), backend, base_store, sync_config, ops, open: Arc::default(),
+            queue: Arc::clone(&upload_queue), cache_dir: dir.path().into(), version_retention: 0,
+            forget: Arc::new(|_| {}),
+        });
         let handle = MountHandle {
+            decisions,
             name: "test".into(),
             remote: "mock:/".into(),
             mount_path: "/mnt/test".into(),
@@ -213,6 +235,19 @@ mod tests {
         assert_eq!(status.mounts[0].cache.quota_bytes, 5 << 30);
 
         server_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn resolve_reports_what_is_wrong() {
+        let (state, _td) = build_state().await;
+        for (req, answer) in [
+            (r#"{"op":"resolve"}"#, "details missing"),
+            (r#"{"op":"resolve","resolve":{"mount":"x","path":"a","keep":"mine"}}"#, "no mount named 'x'"),
+            (r#"{"op":"resolve","resolve":{"mount":"test","path":"a","keep":"both"}}"#, "'a' not found"),
+        ] {
+            let resp = dispatch(&serde_json::from_str(req).unwrap(), &state).await;
+            assert!(!resp.ok && resp.error.as_deref().unwrap().contains(answer), "{req}: {resp:?}");
+        }
     }
 
     #[tokio::test]

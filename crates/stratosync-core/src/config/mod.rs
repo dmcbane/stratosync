@@ -90,6 +90,11 @@ impl Default for DaemonConfig {
     }
 }
 
+impl DaemonConfig {
+    /// Where the daemon listens for the CLI.
+    pub fn socket_path(&self) -> PathBuf { self.socket.clone().unwrap_or_else(default_runtime_socket) }
+}
+
 // ── Metrics ───────────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -159,6 +164,11 @@ pub struct SyncConfig {
     pub upload_debounce_ms:        u64,
     pub upload_close_debounce_ms:  u64,
     pub text_conflict_strategy:    ConflictStrategy,
+    /// What to do when a file was changed both here and in the cloud.
+    pub on_conflict:               OnConflict,
+    /// With `on_conflict = "ask"`: larger files get no safety copy in the
+    /// cloud while they wait. "0": no file does.
+    pub conflict_copy_max_size:    String,
     pub base_retention_days:       u32,
     pub base_max_file_size:        String,
     pub text_extensions:           Vec<String>,
@@ -189,6 +199,8 @@ impl Default for SyncConfig {
             upload_debounce_ms:        2000,
             upload_close_debounce_ms:  500,
             text_conflict_strategy:    ConflictStrategy::KeepBoth,
+            on_conflict:               OnConflict::KeepBoth,
+            conflict_copy_max_size:    "2 GiB".into(),
             base_retention_days:       30,
             base_max_file_size:        "10 MB".into(),
             text_extensions:           crate::base_store::DEFAULT_TEXT_EXTENSIONS
@@ -205,7 +217,8 @@ impl SyncConfig {
     /// the getters below can then rely on them.
     pub fn check_sizes(&self) -> anyhow::Result<()> {
         for (key, value) in [("base_max_file_size", &self.base_max_file_size), ("prefetch_threshold", &self.prefetch_threshold),
-                             ("header_prefetch_size", &self.header_prefetch_size), ("auto_hydrate_max_size", &self.auto_hydrate_max_size)] {
+                             ("header_prefetch_size", &self.header_prefetch_size), ("auto_hydrate_max_size", &self.auto_hydrate_max_size),
+                             ("conflict_copy_max_size", &self.conflict_copy_max_size)] {
             if value.is_empty() && key != "base_max_file_size" { continue; }
             parse_size(value).map_err(|e| e.context(format!("config: {key} = {value:?}")))?;
         }
@@ -214,6 +227,9 @@ impl SyncConfig {
     pub fn upload_debounce(&self)       -> Duration { Duration::from_millis(self.upload_debounce_ms)       }
     pub fn upload_close_debounce(&self) -> Duration { Duration::from_millis(self.upload_close_debounce_ms) }
     pub fn base_max_file_size_bytes(&self) -> anyhow::Result<u64> { parse_size(&self.base_max_file_size) }
+    pub fn conflict_copy_max_size_bytes(&self) -> u64 {
+        parse_size(&self.conflict_copy_max_size).unwrap_or(0)
+    }
     /// Returns the prefetch size threshold in bytes, or 0 if disabled.
     pub fn prefetch_threshold_bytes(&self) -> u64 {
         parse_size(&self.prefetch_threshold).unwrap_or(0)
@@ -235,6 +251,15 @@ impl SyncConfig {
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ConflictStrategy { KeepBoth, Merge }
+
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum OnConflict {
+    /// The cloud version keeps the name; ours becomes a copy next to it.
+    KeepBoth,
+    /// Keep working with our version until the user decides.
+    Ask,
+}
 
 // ── Mount ─────────────────────────────────────────────────────────────────────
 

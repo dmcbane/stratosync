@@ -191,7 +191,9 @@ pub async fn handle_release(
         open.closed(entry.inode, entry.writer);
         // If dirty, trigger close-debounce upload
         let dirty = match db.get_by_inode(entry.inode).await {
-            Ok(fe) => fe.is_some_and(|fe| fe.status == SyncStatus::Dirty),
+            // Waiting for the user's choice: its safety copy may need an update.
+            Ok(fe) => fe.is_some_and(|fe| fe.status == SyncStatus::Dirty
+                || (entry.writer && fe.status == SyncStatus::Conflict && fe.cache_path.is_some())),
             // The queue checks again. Better once too often than never.
             Err(e) => { error!(inode = entry.inode, "after close: {e:#}"); true }
         };
@@ -288,6 +290,8 @@ pub async fn handle_mkdir(
         return Err(libc::EPERM);
     }
 
+    if db.is_detached(parent, name).await.map_err(db_errno("mkdir"))? { return Err(libc::EBUSY); }
+
     // Insert DB entry immediately so the directory is visible in listings
     let inode = db.insert_file(&NewFileEntry {
         mount_id,
@@ -331,11 +335,16 @@ pub async fn handle_unlink(
     let _lock = open.lock(entry.inode).await;
     let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("unlink"))?.ok_or(libc::ENOENT)?;
 
-    // Record the cloud delete before forgetting the file.
-    if maybe_in_cloud(db, &entry).await? {
-        ops.push("delete", &entry.remote_path, None).await.map_err(db_errno("unlink"))?;
+    // A file with an undecided conflict: the cloud has someone else's version,
+    // which stays. `sync::decisions` brings it back, unless a program is
+    // saving by deleting and creating.
+    if !db.detach_conflict(entry.inode, true).await.map_err(db_errno("unlink"))? {
+        // Record the cloud delete before forgetting the file.
+        if maybe_in_cloud(db, &entry).await? {
+            ops.push("delete", &entry.remote_path, None).await.map_err(db_errno("unlink"))?;
+        }
+        db.delete_entry(entry.inode).await.map_err(db_errno("unlink"))?;
     }
-    db.delete_entry(entry.inode).await.map_err(db_errno("unlink"))?;
 
     // ENOENT is acceptable (file may not have been hydrated).
     if let Some(cp) = &entry.cache_path {
@@ -373,7 +382,9 @@ pub async fn handle_rmdir(
 
     // Check for children — refuse to rmdir non-empty
     let children = db.list_children(mount_id, entry.inode).await.map_err(io_error)?;
-    if !children.is_empty() { return Err(libc::ENOTEMPTY); }
+    if !children.is_empty() || db.has_detached(entry.inode).await.map_err(db_errno("rmdir"))? {
+        return Err(libc::ENOTEMPTY);
+    }
 
     ops.push("rmdir", &entry.remote_path, None).await.map_err(db_errno("rmdir"))?;
     db.delete_entry(entry.inode).await.map_err(db_errno("rmdir"))?;
@@ -416,6 +427,7 @@ pub async fn handle_rename(
             (false, true) => return Err(libc::EISDIR),
             (true, true) if !db.list_children(mount_id, d.inode).await.map_err(db_errno("rename"))?.is_empty()
                 => return Err(libc::ENOTEMPTY),
+            (true, true) if db.has_detached(d.inode).await.map_err(db_errno("rename"))? => return Err(libc::ENOTEMPTY),
             _ => {}
         }
     }
@@ -424,6 +436,18 @@ pub async fn handle_rename(
     let _lock = open.lock(entry.inode).await;
     let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("rename"))?.ok_or(libc::ENOENT)?;
 
+    // Does the new name belong to a conflict the user has not decided? Then
+    // this is a program saving a new version: it takes the conflict over, and
+    // the cloud version there must stay. That needs the content locally.
+    let _dest_lock = match &dest { Some(d) => Some(open.lock(d.inode).await), None => None };
+    let dest_waits = match &dest {
+        Some(d) => db.conflict_of(d.inode).await.map_err(db_errno("rename"))?.is_some(),
+        None => false,
+    };
+    let name_waits = dest_waits || db.is_detached(new_parent, new_name).await.map_err(db_errno("rename"))?;
+    let local = entry.status.has_local_data() && entry.cache_path.is_some();
+    if name_waits && (is_dir || !local) { return Err(libc::EBUSY); }
+
     // The cloud rename must not start before the local one is complete.
     let _hold = ops.hold().await;
 
@@ -431,14 +455,24 @@ pub async fn handle_rename(
     // that also replaces the destination. Otherwise the coming upload to
     // the new name does it all. Never delete the destination separately:
     // that delete could land after the upload and destroy the new version.
+    //
+    // A waiting file becomes a new file under its new name. What the cloud
+    // has at the old name is someone else's version, and stays there.
+    let entry = if db.detach_conflict(entry.inode, false).await.map_err(db_errno("rename"))? {
+        db.get_by_inode(entry.inode).await.map_err(db_errno("rename"))?.ok_or(libc::ENOENT)?
+    } else { entry };
     let in_cloud = maybe_in_cloud(db, &entry).await?;
-    if in_cloud {
+    if in_cloud && name_waits {
+        ops.push("delete", &entry.remote_path, None).await.map_err(db_errno("rename"))?;
+    } else if in_cloud {
         ops.push("rename", &entry.remote_path, Some(&new_remote)).await.map_err(db_errno("rename"))?;
     }
 
     let mut replaces = None;
     if let Some(d) = &dest {
-        replaces = db.take_entry(d.inode).await.map_err(db_errno("rename"))?;
+        if !db.detach_conflict(d.inode, true).await.map_err(db_errno("rename"))? {
+            replaces = db.take_entry(d.inode).await.map_err(db_errno("rename"))?;
+        }
         super::header_cache::invalidate_header(cache_dir, d.inode).await;
         if let Some(cp) = &d.cache_path {
             if let Err(e) = tokio::fs::remove_file(cp).await {

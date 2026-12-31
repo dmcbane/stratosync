@@ -1,93 +1,101 @@
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use anyhow::{Context, Result};
 use stratosync_core::{
     backend::RcloneBackend,
     base_store::BaseStore,
-    config::{default_data_dir, MountConfig},
+    config::{default_data_dir, Config, MountConfig},
+    ipc::{IpcRequest, Keep, ResolveRequest},
     merge::{self, MergeOutcome},
-    state::StateDb,
+    state::{original_name, Conflict, StateDb},
     types::FileEntry,
     Backend,
 };
 
 // ── List conflicts (default subcommand) ──────────────────────────────────────
 
+/// One file waiting for a decision, as shown to the user.
+fn describe(c: &Conflict, file: &Path, now: i64) -> String {
+    use bytesize::ByteSize;
+    let cloud = if c.remote_gone { "deleted".into() }
+                else { format!("{}, changed {}", ByteSize(c.remote_size), when(c.remote_mtime)) };
+    let copy = match (c.copied, c.copy_is_current()) {
+        (_, true)        => "up to date",
+        (Some(_), false) => "out of date (being updated, or the file is over conflict_copy_max_size)",
+        (None, _)        => "none yet (being uploaded, or the file is over conflict_copy_max_size)",
+    };
+    let yours = if c.inode.is_some() { ByteSize(c.local_size).to_string() }
+                else { "deleted or renamed; the cloud version will be back in a few seconds".into() };
+    let hours = (now - c.detected_at).max(0) / 3600;
+    let waiting = match hours { 0 => "less than an hour".into(), 1..=47 => format!("{hours} h"), h => format!("{} days", h / 24) };
+    format!("  {}\n    yours: {yours}\n    cloud: {cloud}\n    safety copy of yours: {copy}\n    waiting for: {waiting}\n",
+        file.display())
+}
+
+fn when(t: SystemTime) -> String {
+    chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M").to_string()
+}
+
 pub async fn list(config_path: &Path) -> Result<()> {
     let cfg = crate::config_io::load(config_path)?;
-    let mut found_any = false;
+    let (mut any_waiting, mut any_copies) = (false, false);
+    let now = chrono::Utc::now().timestamp();
 
     for mount in cfg.mounts.iter().filter(|m| m.enabled) {
-        let db_path = default_data_dir().join(format!("{}.db", mount.name));
+        let Some((db, mount_id)) = open_db(mount).await? else { continue };
+        let root = expand_tilde(&mount.resolved_mount_path());
+        let waiting = db.conflicts(mount_id).await?;
+        let copies = collect_conflict_entries(&db, mount_id).await?;
+        if waiting.is_empty() && copies.is_empty() { continue; }
+        println!("Mount: {}\n{}", mount.name, "─".repeat(60));
 
-        if !db_path.exists() { continue; }
-
-        let db = StateDb::open(&db_path)?;
-        let Some(mount_id) = db.get_mount_id(&mount.name).await? else { continue };
-
-        let entries = collect_conflict_entries(&db, mount_id).await?;
-        if entries.is_empty() { continue; }
-
-        found_any = true;
-        let mount_fuse = expand_tilde(&mount.resolved_mount_path());
-        println!("Mount: {}", mount.name);
-        println!("{}", "─".repeat(60));
-
-        for sibling in &entries {
-            let ts = chrono::DateTime::from_timestamp(
-                    sibling.mtime.duration_since(std::time::UNIX_EPOCH)
-                        .unwrap_or_default().as_secs() as i64, 0)
-                .map(|d| d.format("%Y-%m-%d %H:%M UTC").to_string())
-                .unwrap_or_else(|| "unknown".into());
-
-            // Locate the canonical entry so we can show its FUSE path.
-            let canonical_fuse = if let Some(canon) =
-                find_conflict_sibling(&db, mount_id, sibling).await?
-            {
-                let rel = canon.remote_path.trim_start_matches('/');
-                Some(mount_fuse.join(rel))
-            } else {
-                None
-            };
-
-            println!("  {}", sibling.name);
-            println!("    conflict:  {}", sibling.remote_path);
-            println!("    size: {}  |  modified: {ts}",
-                bytesize::ByteSize(sibling.size));
-            if let Some(ref canon_path) = canonical_fuse {
-                println!("    resolve via: {}", canon_path.display());
+        if !waiting.is_empty() {
+            any_waiting = true;
+            println!("Waiting for your decision (oldest first):\n");
+            for c in &waiting { println!("{}", describe(c, &root.join(&c.path), now)); }
+        }
+        if !copies.is_empty() {
+            any_copies = true;
+            println!("Both versions kept (yours is the copy):\n");
+        }
+        for copy in &copies {
+            println!("  {}", copy.name);
+            println!("    size: {}  |  modified: {}", bytesize::ByteSize(copy.size), when(copy.mtime));
+            if let Some(file) = find_conflict_sibling(&db, mount_id, copy).await? {
+                println!("    copy of: {}", root.join(file.remote_path.trim_start_matches('/')).display());
             }
             println!();
         }
     }
 
-    if !found_any {
+    if !any_waiting && !any_copies {
         println!("No conflicts found.");
-    } else {
-        println!("To resolve, pass the canonical file path shown above:");
-        println!("  stratosync conflicts keep-local  <path>   — upload local, discard remote");
-        println!("  stratosync conflicts keep-remote <path>   — download remote, discard local");
-        println!("  stratosync conflicts merge       <path>   — attempt 3-way merge");
-        println!("  stratosync conflicts diff        <path>   — show differences");
-        println!("  stratosync conflicts cleanup              — remove conflicts whose content matches the canonical");
+        return Ok(());
     }
-
+    println!("To resolve one, pass the path of the file:");
+    println!("  stratosync conflicts diff    PATH                 show the differences");
+    println!("  stratosync conflicts resolve PATH --keep mine     your version replaces the cloud's");
+    println!("  stratosync conflicts resolve PATH --keep cloud    the cloud version replaces yours");
+    if any_waiting {
+        println!("  stratosync conflicts resolve PATH --keep both     yours becomes a copy next to it");
+        println!("  stratosync conflicts resolve --all --keep both    the same for every waiting file");
+    }
+    println!("  stratosync conflicts merge   PATH                 combine two text versions");
+    if any_copies { println!("  stratosync conflicts cleanup                      remove copies identical to their file"); }
     Ok(())
 }
 
-// ── Path resolution ──────────────────────────────────────────────────────────
-
-struct ResolveContext {
-    db:               StateDb,
-    mount_id:         u32,
-    /// Always the canonical entry (never the .conflict.* sibling).
-    entry:            FileEntry,
-    /// The .conflict.* sibling, when one exists.
-    conflict_sibling: Option<FileEntry>,
-    backend:          Arc<dyn Backend>,
-    mount:            MountConfig,
+/// The state database of a mount, if the daemon has ever used that mount.
+async fn open_db(mount: &MountConfig) -> Result<Option<(StateDb, u32)>> {
+    let path = default_data_dir().join(format!("{}.db", mount.name));
+    if !path.exists() { return Ok(None); }
+    let db = StateDb::open(&path)?;
+    Ok(db.get_mount_id(&mount.name).await?.map(|id| (db, id)))
 }
+
+// ── Path resolution ──────────────────────────────────────────────────────────
 
 fn expand_tilde(p: &Path) -> PathBuf {
     let s = p.to_string_lossy();
@@ -99,118 +107,23 @@ fn expand_tilde(p: &Path) -> PathBuf {
     p.to_owned()
 }
 
-/// Resolve a user-provided path to the mount, DB entry, backend, and any
-/// conflict sibling file.
-///
-/// The path can be:
-/// - A mount-relative path to the canonical file (e.g. `/mount/docs/report.pdf`)
-/// - A FUSE-visible path to the `.conflict.*` sibling (resolves via name lookup)
-///
-/// In either case `ctx.entry` is always the *canonical* entry and
-/// `ctx.conflict_sibling` is the `.conflict.*` sibling (if found).
-async fn resolve_path(config_path: &Path, user_path: &Path) -> Result<ResolveContext> {
-    let cfg = crate::config_io::load(config_path)?;
-    let user_abs = expand_tilde(user_path);
-
-    let (mount, rel_path) = cfg.mounts.iter()
-        .filter(|m| m.enabled)
-        .filter_map(|m| {
-            let mount_abs = expand_tilde(&m.resolved_mount_path());
-            user_abs.strip_prefix(&mount_abs).ok().map(|rel| (m.clone(), rel.to_path_buf()))
-        })
-        .next()
-        .ok_or_else(|| anyhow::anyhow!(
-            "path {} is not under any configured mount", user_abs.display()
-        ))?;
-
-    let db_path = default_data_dir().join(format!("{}.db", mount.name));
-    anyhow::ensure!(db_path.exists(), "no database for mount '{}'", mount.name);
-
-    let db = StateDb::open(&db_path)?;
-    let mount_id = db.get_mount_id(&mount.name).await?
-        .ok_or_else(|| anyhow::anyhow!("mount '{}' not found in database", mount.name))?;
-
-    let rel_str = rel_path.to_string_lossy();
-    let rel_str = rel_str.trim_start_matches('/');
-
-    // Primary lookup: by remote_path (exact match, with/without leading slash).
-    let entry_raw = {
-        let with_slash = format!("/{rel_str}");
-        match db.get_by_remote_path(mount_id, &with_slash).await? {
-            Some(e) => Some(e),
-            None    => db.get_by_remote_path(mount_id, rel_str).await?,
-        }
-    };
-
-    // Fallback for conflict sibling FUSE paths: conflict siblings are stored
-    // under .stratosync-conflicts/ so their remote_path never matches the
-    // user-visible FUSE path.  When the filename contains ".conflict." and the
-    // primary lookup found nothing, search by name within the mount.
-    let entry_raw = match entry_raw {
-        Some(e) => e,
-        None => {
-            let fuse_name = Path::new(rel_str)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(rel_str);
-
-            if fuse_name.contains(".conflict.") {
-                let inode = {
-                    let conn = db.raw_conn().await;
-                    let inodes: Vec<u64> = conn.prepare(
-                        "SELECT inode FROM file_index
-                         WHERE mount_id=?1 AND name=?2
-                         LIMIT 1",
-                    )?.query_map(
-                        rusqlite::params![mount_id, fuse_name],
-                        |r| Ok(r.get::<_, i64>(0)? as u64),
-                    )?.collect::<rusqlite::Result<_>>()?;
-                    inodes.into_iter().next()
-                };
-                match inode {
-                    Some(i) => db.get_by_inode(i).await?
-                        .ok_or_else(|| anyhow::anyhow!("file not found in database: {rel_str}"))?,
-                    None => anyhow::bail!("file not found in database: {rel_str}"),
-                }
-            } else {
-                anyhow::bail!("file not found in database: {rel_str}")
-            }
-        }
-    };
-
-    // Normalize roles: ctx.entry must always be the canonical; if the lookup
-    // returned a conflict sibling, swap so we hold (canonical, sibling).
-    let (entry, conflict_sibling) =
-        normalize_conflict_roles(&db, mount_id, entry_raw).await?;
-
-    let backend: Arc<dyn Backend> = Arc::new(RcloneBackend::new(&mount.remote)?);
-
-    Ok(ResolveContext { db, mount_id, entry, conflict_sibling, backend, mount })
+/// The mount a path is in, and the path inside it.
+fn split_path(cfg: &Config, user_path: &Path) -> Result<(MountConfig, String)> {
+    let path = std::path::absolute(expand_tilde(user_path))?;
+    cfg.mounts.iter().filter(|m| m.enabled).find_map(|m| {
+        let rel = path.strip_prefix(expand_tilde(&m.resolved_mount_path())).ok()?;
+        Some((m.clone(), rel.to_string_lossy().into_owned()))
+    }).ok_or_else(|| anyhow::anyhow!("path {} is not under any configured mount", path.display()))
 }
 
-/// Return `(canonical, sibling?)` regardless of which end of the pair `entry`
-/// represents.  If `entry` already is the canonical, calls
-/// `find_conflict_sibling` to locate its sibling.  If `entry` is the sibling
-/// (contains ".conflict." in name), locates the canonical instead and swaps.
-async fn normalize_conflict_roles(
-    db: &StateDb,
-    mount_id: u32,
-    entry: FileEntry,
-) -> Result<(FileEntry, Option<FileEntry>)> {
-    if entry.name.contains(".conflict.") {
-        // Entry is the sibling — find canonical via the reverse lookup.
-        let canonical = find_conflict_sibling(db, mount_id, &entry)
-            .await?
-            .ok_or_else(|| anyhow::anyhow!(
-                "'{}' looks like a conflict file but its canonical entry could not \
-                 be found in the database",
-                entry.name
-            ))?;
-        Ok((canonical, Some(entry)))
-    } else {
-        // Entry is the canonical — find sibling if present.
-        let sibling = find_conflict_sibling(db, mount_id, &entry).await?;
-        Ok((entry, sibling))
+/// The row at a path as seen in the mount. A conflict copy is stored
+/// elsewhere in the cloud, so go by folder and name for those.
+async fn find_row(db: &StateDb, mount_id: u32, rel: &str) -> Result<Option<FileEntry>> {
+    if let Some(e) = db.get_by_remote_path(mount_id, rel).await? { return Ok(Some(e)); }
+    let (dir, name) = rel.rsplit_once('/').unwrap_or(("/", rel));
+    match db.get_by_remote_path(mount_id, dir).await? {
+        Some(dir) => db.get_by_parent_name(mount_id, dir.inode, name).await,
+        None      => Ok(None),
     }
 }
 
@@ -228,14 +141,7 @@ async fn find_conflict_sibling(
         let conn = db.raw_conn().await;
 
         if entry.name.contains(".conflict.") {
-            if let Some(idx) = entry.name.find(".conflict.") {
-                let stem = &entry.name[..idx];
-                let ext = entry.name.rsplit('.').next().unwrap_or("");
-                let canonical_name = if ext.is_empty() || stem.ends_with(&format!(".{ext}")) {
-                    stem.to_owned()
-                } else {
-                    format!("{stem}.{ext}")
-                };
+            if let Some(canonical_name) = original_name(&entry.name) {
                 let rows: Vec<i64> = conn.prepare(
                     "SELECT inode FROM file_index
                      WHERE mount_id=?1 AND parent_inode=?2 AND name=?3"
@@ -270,172 +176,161 @@ async fn find_conflict_sibling(
     }
 }
 
-/// Cleanup after resolution: delete conflict sibling from remote and DB,
-/// then update canonical entry to Cached status.
-async fn finalize_resolution(
-    db: &StateDb,
-    backend: &dyn Backend,
-    entry: &FileEntry,
-    conflict_sibling: Option<&FileEntry>,
-    cache_path: &Path,
-) -> Result<()> {
-    // Delete conflict sibling
-    if let Some(sibling) = conflict_sibling {
-        if let Err(reason) = backend.delete(&sibling.remote_path).await {
-            // NotFound is fine — sibling may have already been cleaned up
-            if !matches!(reason, stratosync_core::types::SyncError::NotFound { .. }) {
-                anyhow::bail!("failed to delete conflict file '{}': {reason}", sibling.remote_path);
+// ── resolve ──────────────────────────────────────────────────────────────────
+
+/// Only the daemon carries out choices: it knows about running transfers
+/// and programs that have the file open.
+async fn ask_daemon(cfg: &Config, mount: &str, path: &str, keep: Keep, shown: Option<String>) -> Result<String> {
+    let request = ResolveRequest { mount: mount.to_owned(), path: path.to_owned(), keep, shown };
+    let answer = crate::ipc_client::request(&cfg.daemon.socket_path(),
+        &IpcRequest { op: "resolve".into(), resolve: Some(request) }).await?;
+    Ok(answer.as_str().unwrap_or("Done.").to_owned())
+}
+
+pub async fn resolve(config_path: &Path, path: &Path, keep: Keep) -> Result<()> {
+    let cfg = crate::config_io::load(config_path)?;
+    let (mount, rel) = split_path(&cfg, path)?;
+    let row = match open_db(&mount).await? {
+        Some((db, mount_id)) => find_row(&db, mount_id, &rel).await?,
+        None => None,
+    };
+    // Not found: the daemon knows if it was only just deleted.
+    let stored = row.map_or(rel, |r| r.remote_path);
+    println!("{}", ask_daemon(&cfg, &mount.name, &stored, keep, None).await?);
+    Ok(())
+}
+
+pub async fn resolve_all(config_path: &Path, keep: Keep) -> Result<()> {
+    anyhow::ensure!(keep == Keep::Both,
+        "--all only works with --keep both: the other choices give up a version, so make them per file");
+    let cfg = crate::config_io::load(config_path)?;
+    let (mut done, mut failed) = (0, 0);
+    for mount in cfg.mounts.iter().filter(|m| m.enabled) {
+        let Some((db, mount_id)) = open_db(mount).await? else { continue };
+        for c in db.conflicts(mount_id).await?.iter().filter(|c| c.inode.is_some()) {
+            match ask_daemon(&cfg, &mount.name, &c.path, keep, None).await {
+                Ok(answer) => { done += 1; println!("{answer}"); }
+                Err(e)     => { failed += 1; eprintln!("{}: {e:#}", c.path); }
             }
         }
-        db.delete_entry(sibling.inode).await
-            .context("failed to remove conflict sibling from database")?;
     }
-
-    // Update canonical entry to Cached
-    let meta = backend.stat(&entry.remote_path).await
-        .context("failed to stat remote after resolution")?;
-    db.set_cached(
-        entry.inode, cache_path, meta.size,
-        meta.etag.as_deref(), meta.mtime, meta.size,
-    ).await.context("failed to update database status")?;
-
+    println!("{done} resolved, {failed} still waiting.");
+    anyhow::ensure!(failed == 0, "{failed} conflicts could not be resolved");
     Ok(())
 }
 
-// ── keep-local ───────────────────────────────────────────────────────────────
+// ── merge and diff ───────────────────────────────────────────────────────────
 
-pub async fn keep_local(config_path: &Path, path: &Path) -> Result<()> {
-    let ctx = resolve_path(config_path, path).await?;
-
-    let cache_path = ctx.entry.cache_path.as_ref()
-        .ok_or_else(|| anyhow::anyhow!(
-            "'{}' is not cached locally — use keep-remote instead", ctx.entry.name
-        ))?;
-
-    anyhow::ensure!(cache_path.exists(),
-        "local cache file missing: {}", cache_path.display());
-
-    // Upload local version (no ETag check — force overwrite)
-    ctx.backend.upload(cache_path, &ctx.entry.remote_path, None).await
-        .context("failed to upload local version")?;
-
-    finalize_resolution(
-        &ctx.db, &*ctx.backend,
-        &ctx.entry, ctx.conflict_sibling.as_ref(),
-        cache_path,
-    ).await?;
-
-    println!("Resolved: kept local version of '{}'", ctx.entry.name);
-    Ok(())
+/// Both versions of a file with a conflict, as local files.
+struct Versions {
+    db: StateDb,
+    cfg: Config,
+    mount: MountConfig,
+    file: FileEntry,
+    /// Set while the file waits for a decision. Otherwise both versions were
+    /// kept: the file has the cloud's, and yours is in a copy.
+    waiting: Option<Conflict>,
+    mine: PathBuf,
+    cloud: PathBuf,
+    _tmp: TempDir,
 }
 
-// ── keep-remote ──────────────────────────────────────────────────────────────
-
-pub async fn keep_remote(config_path: &Path, path: &Path) -> Result<()> {
-    let ctx = resolve_path(config_path, path).await?;
-
-    let cache_path = ctx.entry.cache_path.clone().unwrap_or_else(|| {
-        ctx.mount.cache_dir().join(ctx.entry.remote_path.trim_start_matches('/'))
-    });
-
-    // Ensure parent directory exists
-    if let Some(parent) = cache_path.parent() {
-        std::fs::create_dir_all(parent)
-            .context("failed to create cache directory")?;
+/// Removed when dropped.
+struct TempDir(PathBuf);
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        if let Err(e) = std::fs::remove_dir_all(&self.0) { eprintln!("warning: {}: {e}", self.0.display()); }
     }
-
-    // Download remote version to local cache
-    ctx.backend.download(&ctx.entry.remote_path, &cache_path).await
-        .context("failed to download remote version")?;
-
-    finalize_resolution(
-        &ctx.db, &*ctx.backend,
-        &ctx.entry, ctx.conflict_sibling.as_ref(),
-        &cache_path,
-    ).await?;
-
-    println!("Resolved: kept remote version of '{}'", ctx.entry.name);
-    Ok(())
 }
 
-// ── merge ────────────────────────────────────────────────────────────────────
+async fn both_versions(config_path: &Path, path: &Path) -> Result<Versions> {
+    let cfg = crate::config_io::load(config_path)?;
+    let (mount, rel) = split_path(&cfg, path)?;
+    let (db, mount_id) = open_db(&mount).await?
+        .ok_or_else(|| anyhow::anyhow!("no database for mount '{}'", mount.name))?;
+    let row = find_row(&db, mount_id, &rel).await?
+        .ok_or_else(|| anyhow::anyhow!("file not found in database: {rel}"))?;
+    let backend = RcloneBackend::new(&mount.remote)?;
+    let tmp = mount.cache_dir().join(".meta").join(format!("conflict-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp).with_context(|| format!("create {}", tmp.display()))?;
+    let _tmp = TempDir(tmp.clone());
+    let cloud = tmp.join("cloud");
+
+    if let Some(c) = db.conflict_of(row.inode).await? {
+        anyhow::ensure!(!c.remote_gone, "'{}' was deleted in the cloud, so there is nothing to compare with", c.name);
+        backend.download(&c.path, &cloud).await.context("downloading the cloud version")?;
+        // Of the version just downloaded, or an older one: never a newer.
+        let there = backend.stat(&c.path).await.context("asking the cloud")?;
+        anyhow::ensure!(c.shows(Some(&there)),
+            "'{}' has just changed in the cloud again. Try again in a minute.", c.name);
+        let mine = c.cache_path.clone().context("no local version")?;
+        return Ok(Versions { db, cfg, mount, file: row, waiting: Some(c), mine, cloud, _tmp });
+    }
+    let (file, copy) = db.conflict_pair(&row).await?
+        .ok_or_else(|| anyhow::anyhow!("'{}' has no conflict", row.name))?;
+    let mine = tmp.join("mine");
+    backend.download(&copy.remote_path, &mine).await.context("downloading your version")?;
+    backend.download(&file.remote_path, &cloud).await.context("downloading the cloud version")?;
+    Ok(Versions { db, cfg, mount, file, waiting: None, mine, cloud, _tmp })
+}
 
 pub async fn merge(config_path: &Path, path: &Path) -> Result<()> {
-    let ctx = resolve_path(config_path, path).await?;
-
-    let cache_path = ctx.entry.cache_path.as_ref()
-        .ok_or_else(|| anyhow::anyhow!(
-            "'{}' is not cached locally — use keep-remote instead", ctx.entry.name
-        ))?;
-
-    anyhow::ensure!(merge::git_available(),
-        "git is required for merge but was not found in PATH");
-
-    // Get base version
-    let base_store = BaseStore::new(ctx.mount.cache_dir().join(".bases"))
-        .context("failed to open base version store")?;
-
-    let base_hash = ctx.db.get_base_hash(ctx.entry.inode, ctx.mount_id).await?
-        .ok_or_else(|| anyhow::anyhow!(
-            "no base version available for '{}' — use keep-local or keep-remote instead",
-            ctx.entry.name
-        ))?;
-
-    let base_path = base_store.object_path(&base_hash);
-    anyhow::ensure!(base_path.exists(),
-        "base version file missing (hash: {base_hash}) — use keep-local or keep-remote instead");
-
-    // Download remote to temp file
-    let remote_tmp = cache_path.with_extension("stratosync-merge-remote");
-    ctx.backend.download(&ctx.entry.remote_path, &remote_tmp).await
-        .context("failed to download remote version for merge")?;
-
-    match merge::try_three_way_merge(&base_path, cache_path, &remote_tmp) {
+    anyhow::ensure!(merge::git_available(), "git is required for merge but was not found in PATH");
+    let v = both_versions(config_path, path).await?;
+    let name = &v.file.name;
+    let base = match v.db.get_base_hash(v.file.inode, v.file.mount_id).await? {
+        Some(hash) => BaseStore::new(v.mount.cache_dir().join(".bases"))?.object_path(&hash),
+        None => anyhow::bail!("the version '{name}' had before both changes is not known, so it can't be merged; \
+                               compare them with `stratosync conflicts diff`"),
+    };
+    let (mine, cloud) = (std::fs::read(&v.mine)?, std::fs::read(&v.cloud)?);
+    let known = std::fs::read(&base).with_context(|| format!("reading the version before both changes ({})", base.display()))?;
+    // Then it is from after the conflict, and merging would undo their changes.
+    anyhow::ensure!(known != cloud, "'{name}' was synced again since, so it can't be merged automatically; \
+                                     compare them with `stratosync conflicts diff`");
+    let in_mount = expand_tilde(&v.mount.resolved_mount_path()).join(v.file.remote_path.trim_start_matches('/'));
+    match merge::try_three_way_merge(&base, &v.mine, &v.cloud) {
         MergeOutcome::Clean(merged) => {
-            std::fs::write(cache_path, &merged)
-                .context("failed to write merged content")?;
-            std::fs::remove_file(&remote_tmp).ok();
-
-            // Upload merged result
-            ctx.backend.upload(cache_path, &ctx.entry.remote_path, None).await
-                .context("failed to upload merged result")?;
-
-            finalize_resolution(
-                &ctx.db, &*ctx.backend,
-                &ctx.entry, ctx.conflict_sibling.as_ref(),
-                cache_path,
-            ).await?;
-
-            // Update base version to the merged result
-            let stored = match base_store.store_base(cache_path) {
-                Ok(hash) => ctx.db.set_base_hash(ctx.entry.inode, ctx.mount_id, &hash, 0).await,
-                Err(e)   => Err(e),
+            // Through the mount, so the daemon sees an ordinary edit.
+            let expected = if v.waiting.is_some() { &mine } else { &cloud };
+            anyhow::ensure!(std::fs::read(&in_mount)? == *expected, "'{name}' was edited meanwhile; try again");
+            let file = std::fs::OpenOptions::new().write(true).truncate(true).open(&in_mount)
+                .with_context(|| format!("open {}", in_mount.display()))?;
+            std::io::Write::write_all(&mut &file, &merged)?;
+            file.sync_all()?;
+            drop(file);
+            let (keep, shown) = match &v.waiting {
+                Some(c) => (Keep::Mine, c.remote_etag.clone()),
+                None    => (Keep::Cloud, None), // the file is merged; the copy can go
             };
-            if let Err(e) = stored {
-                // Merging against the old base later would undo changes.
-                eprintln!("warning: merged version not recorded for later merges: {e:#}");
-                ctx.db.remove_base_hash(ctx.entry.inode, ctx.mount_id).await?;
-            }
-
-            println!("Merge succeeded cleanly — conflict resolved.");
+            ask_daemon(&v.cfg, &v.mount.name, &v.file.remote_path, keep, shown).await
+                .context("merged into the file, but the conflict is still open")?;
+            println!("Merged both versions of '{name}'; uploading the result.");
         }
-        MergeOutcome::ConflictMarkers(merged) => {
-            std::fs::write(cache_path, &merged)
-                .context("failed to write merged content with markers")?;
-            std::fs::remove_file(&remote_tmp).ok();
-
-            println!("Merge has conflicts. Edit the file to resolve conflict markers:");
-            println!("  {}", cache_path.display());
-            println!();
-            println!("Then run:");
-            println!("  stratosync conflicts keep-local {}", path.display());
+        MergeOutcome::ConflictMarkers(marked) => {
+            let dir = default_data_dir().join("merges");
+            std::fs::create_dir_all(&dir)?;
+            let draft = dir.join(name);
+            std::fs::write(&draft, &marked).with_context(|| format!("write {}", draft.display()))?;
+            let keep = if v.waiting.is_some() { "mine" } else { "cloud" };
+            println!("Some edits overlap, so nothing was changed. A draft with both is here:");
+            println!("  {}", draft.display());
+            println!("Edit it, copy it over the file, then finish:");
+            println!("  cp '{}' '{}'", draft.display(), in_mount.display());
+            println!("  stratosync conflicts resolve '{}' --keep {keep}", in_mount.display());
         }
-        MergeOutcome::Failed(reason) => {
-            std::fs::remove_file(&remote_tmp).ok();
-            anyhow::bail!("merge failed: {reason}");
-        }
+        MergeOutcome::Failed(reason) => anyhow::bail!("merge failed: {reason}"),
     }
+    Ok(())
+}
 
+pub async fn diff(config_path: &Path, path: &Path) -> Result<()> {
+    let v = both_versions(config_path, path).await?;
+    let status = std::process::Command::new("diff")
+        .args(["-u", "--label", "cloud", "--label", "yours"]).arg(&v.cloud).arg(&v.mine)
+        .status().context("failed to run diff")?;
+    // diff exits 0=same, 1=different, 2=error
+    anyhow::ensure!(matches!(status.code(), Some(0 | 1)), "diff command failed");
     Ok(())
 }
 
@@ -639,8 +534,9 @@ where
     out
 }
 
-/// Collect every entry that looks like a conflict file — either by
-/// `status='conflict'` or by filename pattern `%.conflict.%`.
+/// Collect every conflict copy — either by `status='conflict'` or by
+/// filename pattern `%.conflict.%`. Files waiting for a decision (conflict
+/// with local content) are not copies: `cleanup` must never touch them.
 /// Results are deduplicated by inode so a sibling that matches both
 /// conditions appears only once.
 async fn collect_conflict_entries(db: &StateDb, mount_id: u32) -> Result<Vec<FileEntry>> {
@@ -648,6 +544,7 @@ async fn collect_conflict_entries(db: &StateDb, mount_id: u32) -> Result<Vec<Fil
     let rows: Vec<u64> = conn.prepare(
         "SELECT inode FROM file_index
          WHERE mount_id=?1 AND (status='conflict' OR name LIKE '%.conflict.%')
+           AND NOT (status='conflict' AND cache_path IS NOT NULL)
          ORDER BY mtime DESC",
     )?
     .query_map(rusqlite::params![mount_id], |r| Ok(r.get::<_, i64>(0)? as u64))?
@@ -670,45 +567,11 @@ async fn collect_conflict_entries(db: &StateDb, mount_id: u32) -> Result<Vec<Fil
     Ok(out)
 }
 
-// ── diff ─────────────────────────────────────────────────────────────────────
-
-pub async fn diff(config_path: &Path, path: &Path) -> Result<()> {
-    let ctx = resolve_path(config_path, path).await?;
-
-    let cache_path = ctx.entry.cache_path.as_ref()
-        .ok_or_else(|| anyhow::anyhow!(
-            "'{}' is not cached locally — cannot diff", ctx.entry.name
-        ))?;
-
-    // Download remote to temp file
-    let remote_tmp = cache_path.with_extension("stratosync-diff-remote");
-    ctx.backend.download(&ctx.entry.remote_path, &remote_tmp).await
-        .context("failed to download remote version for diff")?;
-
-    let status = std::process::Command::new("diff")
-        .args(["-u", "--label", "local", "--label", "remote"])
-        .arg(cache_path)
-        .arg(&remote_tmp)
-        .status()
-        .context("failed to run diff")?;
-
-    std::fs::remove_file(&remote_tmp).ok();
-
-    // diff exits 0=same, 1=different, 2=error
-    if status.code() == Some(2) {
-        anyhow::bail!("diff command failed");
-    }
-
-    Ok(())
-}
-
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
-    use std::time::SystemTime;
     use stratosync_core::{
         backend::mock::MockBackend,
         state::{NewFileEntry, StateDb},
@@ -807,133 +670,51 @@ mod tests {
         assert_eq!(found.unwrap().inode, canonical_inode);
     }
 
-    // ── normalize_conflict_roles ─────────────────────────────────────────────
-
+    /// A copy is shown next to its file but stored elsewhere in the cloud, so
+    /// the path the user sees matches no cloud path.
     #[tokio::test]
-    async fn normalize_from_canonical_returns_canonical_plus_sibling() {
+    async fn a_copy_is_found_by_the_path_the_user_sees() {
         let (db, mount_id) = setup_db().await;
-        let canonical_inode = insert_canonical(&db, mount_id, "doc.txt", None).await;
-        let sibling_inode =
-            insert_sibling(&db, mount_id, "doc.conflict.20250101T000000Z.deadbeef.txt").await;
+        let file = insert_canonical(&db, mount_id, "report.pdf", None).await;
+        let name = "report.conflict.20250101T000000Z.deadbeef.pdf";
+        let copy = insert_sibling(&db, mount_id, name).await;
+        insert_canonical(&db, mount_id, "report", None).await; // not its file
 
-        let canonical = db.get_by_inode(canonical_inode).await.unwrap().unwrap();
-        let (entry, sib) =
-            normalize_conflict_roles(&db, mount_id, canonical).await.unwrap();
-
-        assert_eq!(entry.inode, canonical_inode, "entry must be the canonical");
-        assert_eq!(sib.as_ref().map(|s| s.inode), Some(sibling_inode));
+        for path in [name.to_owned(), format!(".stratosync-conflicts/{name}")] {
+            let row = find_row(&db, mount_id, &path).await.unwrap().unwrap();
+            assert_eq!(row.inode, copy);
+            let (f, c) = db.conflict_pair(&row).await.unwrap().unwrap();
+            assert_eq!((f.inode, c.inode), (file, copy));
+        }
+        let row = db.get_by_inode(file).await.unwrap().unwrap();
+        assert_eq!(db.conflict_pair(&row).await.unwrap().unwrap().1.inode, copy);
+        let other = db.get_by_remote_path(mount_id, "/report").await.unwrap().unwrap();
+        assert!(db.conflict_pair(&other).await.unwrap().is_none());
+        assert!(find_row(&db, mount_id, "nothing/here").await.unwrap().is_none());
     }
 
+    /// `cleanup` deletes what this returns from the cloud, and the path of a
+    /// waiting file is where the other person's version is.
     #[tokio::test]
-    async fn normalize_from_sibling_swaps_to_canonical() {
+    async fn a_waiting_file_is_not_a_copy() {
         let (db, mount_id) = setup_db().await;
-        let canonical_inode = insert_canonical(&db, mount_id, "doc.txt", None).await;
-        let sibling_inode =
-            insert_sibling(&db, mount_id, "doc.conflict.20250101T000000Z.deadbeef.txt").await;
+        let file = insert_canonical(&db, mount_id, "a.txt", Some("/c/a.txt".into())).await;
+        db.set_status(file, SyncStatus::Dirty).await.unwrap();
+        let mock = MockBackend::default();
+        mock.seed_file("/a.txt", b"theirs");
+        let there = mock.stat("/a.txt").await.unwrap();
+        assert!(db.open_conflict(file, "/a.txt", &there, "copies/a").await.unwrap());
+        assert!(collect_conflict_entries(&db, mount_id).await.unwrap().is_empty());
 
-        let sibling = db.get_by_inode(sibling_inode).await.unwrap().unwrap();
-        let (entry, sib) =
-            normalize_conflict_roles(&db, mount_id, sibling).await.unwrap();
-
-        assert_eq!(entry.inode, canonical_inode,
-            "entry must be the canonical, not the sibling");
-        assert_eq!(sib.as_ref().map(|s| s.inode), Some(sibling_inode));
-    }
-
-    // ── finalize_resolution ──────────────────────────────────────────────────
-
-    #[tokio::test]
-    async fn finalize_resolution_removes_sibling_and_caches_canonical() {
-        let (db, mount_id) = setup_db().await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache_file = dir.path().join("report.pdf");
-        std::fs::write(&cache_file, b"remote content").unwrap();
-
-        let canonical_inode =
-            insert_canonical(&db, mount_id, "report.pdf", Some(cache_file.clone())).await;
-        let sibling_inode =
-            insert_sibling(&db, mount_id, "report.conflict.20250101T000000Z.deadbeef.pdf").await;
-
-        let canonical = db.get_by_inode(canonical_inode).await.unwrap().unwrap();
-        let sibling   = db.get_by_inode(sibling_inode).await.unwrap().unwrap();
-
-        let backend = MockBackend::default();
-        // Seed the mock: canonical must exist for stat() to succeed.
-        let backend_arc: Arc<dyn Backend> = Arc::new(backend);
-        backend_arc.upload(&cache_file, "/report.pdf", None).await.unwrap();
-        // Seed sibling so delete() doesn't error.
-        backend_arc.upload(
-            &cache_file,
-            ".stratosync-conflicts/report.conflict.20250101T000000Z.deadbeef.pdf",
-            None,
-        ).await.unwrap();
-
-        finalize_resolution(
-            &db, &*backend_arc,
-            &canonical, Some(&sibling),
-            &cache_file,
-        ).await.unwrap();
-
-        // Sibling must be gone from DB.
-        let sib_after = db.get_by_inode(sibling_inode).await.unwrap();
-        assert!(sib_after.is_none(), "sibling should be removed from DB after resolution");
-
-        // Canonical must be Cached.
-        let canon_after = db.get_by_inode(canonical_inode).await.unwrap().unwrap();
-        assert_eq!(canon_after.status, SyncStatus::Cached,
-            "canonical should be Cached after resolution");
-    }
-
-    /// Core regression: keep-remote called via the sibling's FUSE-visible name
-    /// (e.g. /mount/docs/file.conflict.…txt) should remove the sibling from DB.
-    /// Before the fix this would fail with "file not found in database" because
-    /// the sibling's remote_path is under .stratosync-conflicts/ and never
-    /// matched the FUSE path — the conflict stayed in the list forever.
-    #[tokio::test]
-    async fn finalize_after_normalize_from_sibling_clears_conflict() {
-        let (db, mount_id) = setup_db().await;
-        let dir = tempfile::tempdir().unwrap();
-        let cache_file = dir.path().join("report.pdf");
-        std::fs::write(&cache_file, b"remote content").unwrap();
-
-        let canonical_inode =
-            insert_canonical(&db, mount_id, "report.pdf", Some(cache_file.clone())).await;
-        let sibling_inode =
-            insert_sibling(&db, mount_id, "report.conflict.20250101T000000Z.deadbeef.pdf").await;
-
-        // Simulate what happens when the user passes the sibling's FUSE path:
-        // normalize_conflict_roles is called with the sibling entry and must
-        // swap roles before finalize_resolution runs.
-        let sibling_entry = db.get_by_inode(sibling_inode).await.unwrap().unwrap();
-        let (canonical, conflict_sibling) =
-            normalize_conflict_roles(&db, mount_id, sibling_entry).await.unwrap();
-
-        assert_eq!(canonical.inode, canonical_inode,
-            "normalize must produce the canonical as ctx.entry");
-        assert_eq!(conflict_sibling.as_ref().map(|s| s.inode), Some(sibling_inode),
-            "normalize must keep sibling in conflict_sibling slot");
-
-        let backend_arc: Arc<dyn Backend> = Arc::new(MockBackend::default());
-        backend_arc.upload(&cache_file, "/report.pdf", None).await.unwrap();
-        backend_arc.upload(
-            &cache_file,
-            ".stratosync-conflicts/report.conflict.20250101T000000Z.deadbeef.pdf",
-            None,
-        ).await.unwrap();
-
-        finalize_resolution(
-            &db, &*backend_arc,
-            &canonical, conflict_sibling.as_ref(),
-            &cache_file,
-        ).await.unwrap();
-
-        // The conflict sibling must no longer appear in the DB.
-        assert!(db.get_by_inode(sibling_inode).await.unwrap().is_none(),
-            "sibling must be gone from DB — conflict no longer reported");
-
-        // Canonical must be healthy.
-        let canon = db.get_by_inode(canonical_inode).await.unwrap().unwrap();
-        assert_eq!(canon.status, SyncStatus::Cached);
+        let c = db.conflict_of(file).await.unwrap().unwrap();
+        let text = describe(&c, Path::new("/m/a.txt"), c.detected_at + 3 * 86400);
+        for part in ["/m/a.txt", "yours: 100 B", "cloud: 6 B", "none yet", "3 days"] {
+            assert!(text.contains(part), "{part:?} missing in {text}");
+        }
+        db.conflict_copied(&c).await.unwrap();
+        db.set_conflict_remote(c.id, None).await.unwrap();
+        let text = describe(&db.conflict_of(file).await.unwrap().unwrap(), Path::new("a"), c.detected_at);
+        assert!(text.contains("cloud: deleted") && text.contains("up to date"), "{text}");
     }
 
     /// `collect_conflict_entries` must return each sibling exactly once even

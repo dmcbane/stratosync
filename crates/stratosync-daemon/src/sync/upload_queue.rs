@@ -554,9 +554,15 @@ async fn run_upload(
         _ => return Ok(Uploaded::Blocked),
     };
 
-    // Skip conflict files — they are stored under .stratosync-conflicts/
-    // and must not be re-uploaded through the normal upload path.
+    // Conflict files must not be uploaded through the normal path. One that
+    // waits for the user's choice only gets its safety copy refreshed.
     if entry.status == SyncStatus::Conflict {
+        if entry.cache_path.is_some() {
+            drop(lock);
+            super::decisions::refresh_copy(
+                inode, db, backend, sync_config.conflict_copy_max_size_bytes(), false, Some(progress)).await?;
+            return Ok(Uploaded::Done);
+        }
         debug!(inode, "skipping upload of conflict file");
         return Ok(Uploaded::Done);
     }
@@ -654,6 +660,10 @@ async fn run_upload(
         }
         Err(e) => return Err(e),
     };
+    if db.get_by_inode(inode).await?.is_some_and(|r| r.status == SyncStatus::Conflict) {
+        // Renamed onto the name of a waiting conflict during the upload.
+        return Ok(Uploaded::ChangedMeanwhile);
+    }
     if db.get_by_inode(inode).await?.is_none() {
         // Replaced while uploading: this is the version the new file replaces.
         // First of all, as the size may differ if rclone read the new file.

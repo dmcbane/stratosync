@@ -1230,6 +1230,7 @@ pub mod mock {
         change_token:    u64,
         /// If set, `changes_since` returns this error instead of draining.
         delta_error:     Option<SyncError>,
+        enforce_if_match: bool,
         hold_uploads:    Option<(Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>,
     }
 
@@ -1307,6 +1308,12 @@ pub mod mock {
         pub fn call_log(&self) -> Vec<String> {
             self.inner.lock().unwrap().call_log.clone()
         }
+
+        /// Refuse uploads whose `if_match` isn't the current etag. An etag
+        /// is just the size here, so give versions different sizes.
+        pub fn enforce_if_match(&self) { self.inner.lock().unwrap().enforce_if_match = true; }
+
+        pub fn paths(&self) -> Vec<String> { self.inner.lock().unwrap().files.keys().cloned().collect() }
 
         /// Enable delta (change token) support on this mock.
         pub fn enable_delta(&self) {
@@ -1391,8 +1398,20 @@ pub mod mock {
             &self,
             local:    &Path,
             remote:   &str,
-            _if_match: Option<&str>,
+            if_match: Option<&str>,
         ) -> Result<RemoteMetadata, SyncError> {
+            {
+                let inner = self.inner.lock().unwrap();
+                if inner.enforce_if_match && inner.fail_paths.contains(remote) {
+                    return Err(SyncError::Transient(format!("mock fail: {remote}")));
+                }
+                let there = inner.files.get(remote).map(|(m, _)| m.etag.clone());
+                if let (true, Some(expected), Some(there)) = (inner.enforce_if_match, if_match, there) {
+                    if there.as_deref() != Some(expected) {
+                        return Err(SyncError::Conflict { local: Some(expected.into()), remote: there });
+                    }
+                }
+            }
             let hold = self.inner.lock().unwrap().hold_uploads.clone();
             if let Some((started, go)) = hold {
                 started.notify_one();

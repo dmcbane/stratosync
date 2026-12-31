@@ -16,7 +16,7 @@ use tracing::{debug, info, warn};
 use stratosync_core::{
     backend::Backend,
     base_store::BaseStore,
-    config::{ConflictStrategy, SyncConfig},
+    config::{ConflictStrategy, OnConflict, SyncConfig},
     merge::{MergeOutcome, try_three_way_merge},
     state::StateDb,
     types::{FileEntry, FileKind, SyncStatus, CONFLICT_PREFIX},
@@ -49,6 +49,9 @@ pub async fn resolve(
     has_git:     bool,
     open:        &OpenTable,
 ) -> Result<()> {
+    // A file the user was asked about stays that way, whatever the setting
+    // says by now.
+    let ask = sync_config.on_conflict == OnConflict::Ask || db.has_conflict(entry.inode).await?;
     let cache_path = match &entry.cache_path {
         Some(p) => p.clone(),
         None => {
@@ -133,6 +136,9 @@ pub async fn resolve(
                             let _ = tokio::fs::remove_file(&remote_tmp).await;
                             return Ok(());
                         }
+                        MergeOutcome::ConflictMarkers(_) if ask => {
+                            let _ = tokio::fs::remove_file(&remote_tmp).await;
+                        }
                         MergeOutcome::ConflictMarkers(merged) => {
                             info!(
                                 inode = entry.inode,
@@ -168,6 +174,8 @@ pub async fn resolve(
             }
         }
     }
+
+    if ask { return wait_for_choice(entry, &cache_path, db, backend, open).await; }
 
     // ── Keep-both fallback ───────────────────────────────────────────────────
 
@@ -252,6 +260,25 @@ pub async fn resolve(
     );
 
     Ok(())
+}
+
+/// Leave both versions as they are until the user decides. The upload queue
+/// makes the safety copy, and `Decisions` tells the user.
+async fn wait_for_choice(
+    entry: &FileEntry, cache_path: &Path, db: &StateDb, backend: &Arc<dyn Backend>, open: &OpenTable,
+) -> Result<()> {
+    let there = backend.stat(&entry.remote_path).await?;
+    let copy = conflict_remote_path(&entry.remote_path, &make_conflict_name(&entry.name, cache_path));
+    // Deletes and renames hold this lock and look at the status first.
+    let _lock = open.lock(entry.inode).await;
+    if db.open_conflict(entry.inode, &entry.remote_path, &there, &copy).await? {
+        info!(inode = entry.inode, path = %entry.remote_path, "changed here and in the cloud; waiting for the user's choice");
+        return Ok(());
+    }
+    match db.get_by_inode(entry.inode).await? {
+        Some(e) if e.status == SyncStatus::Uploading => anyhow::bail!("the file was moved meanwhile"),
+        _ => Ok(()),
+    }
 }
 
 // ── Conflict filename ─────────────────────────────────────────────────────────
@@ -597,6 +624,32 @@ mod tests {
             .collect();
         assert_eq!(conflict_entries.len(), 1, "should have one conflict sibling");
         assert!(conflict_entries[0].name.starts_with("config.conflict."));
+    }
+
+    #[tokio::test]
+    async fn e2e_asking_leaves_overlapping_edits_alone() {
+        if !git_available() {
+            eprintln!("skipping: git not available");
+            return;
+        }
+        let (db, backend, base_store, cfg, dir, mount_id) = setup_e2e().await;
+        let cfg = Arc::new(SyncConfig { on_conflict: OnConflict::Ask, ..(*cfg).clone() });
+        let cache = dir.path().join("a.txt");
+        let entry = insert_file_entry(&db, mount_id, "a.txt", &cache, b"line1 MINE\n").await;
+        let other = dir.path().join("other");
+        std::fs::write(&other, "line1\n").unwrap();
+        let hash = base_store.store_base(&other).unwrap();
+        db.set_base_hash(entry.inode, mount_id, &hash, 6).await.unwrap();
+        std::fs::write(&other, "line1 THEIRS\n").unwrap();
+        backend.upload(&other, "a.txt", None).await.unwrap();
+
+        db.claim_upload(entry.inode).await.unwrap();
+        resolve(&entry, &db, &backend, &base_store, &cfg, true, &OpenTable::default()).await.unwrap();
+
+        assert_eq!(std::fs::read(&cache).unwrap(), b"line1 MINE\n");
+        assert_eq!(db.get_by_inode(entry.inode).await.unwrap().unwrap().status, SyncStatus::Conflict);
+        assert!(db.conflict_of(entry.inode).await.unwrap().is_some());
+        assert_eq!(backend.download_range("a.txt", 0, 99).await.unwrap(), b"line1 THEIRS\n");
     }
 
     #[tokio::test]

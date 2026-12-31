@@ -16,7 +16,7 @@ use stratosync_core::{
 };
 
 use crate::fuse::{HydrationTracker, HydrationWaiters};
-use crate::sync::UploadQueue;
+use crate::sync::{Decisions, UploadQueue};
 
 /// A single mount's live handles. Cheap to clone (all Arcs).
 pub struct MountHandle {
@@ -30,6 +30,7 @@ pub struct MountHandle {
     pub poller_state:      Arc<RwLock<PollerStatus>>,
     pub hydration_waiters: HydrationWaiters,
     pub hydration_tracker: HydrationTracker,
+    pub decisions:         Arc<Decisions>,
 }
 
 pub struct DaemonState {

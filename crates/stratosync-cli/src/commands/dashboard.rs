@@ -7,7 +7,7 @@ use std::io;
 use std::path::Path;
 use std::time::{Duration, Instant, UNIX_EPOCH, SystemTime};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use bytesize::ByteSize;
 use crossterm::{
     event::{self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode},
@@ -17,14 +17,11 @@ use crossterm::{
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, Borders, Cell, Paragraph, Row, Table};
 use stratosync_core::{
-    config::default_runtime_socket,
-    ipc::{ActiveHydration, ActiveUpload, DaemonStatus, IpcResponse, MountStatus, QueueStatus},
+    ipc::{ActiveHydration, ActiveUpload, DaemonStatus, IpcRequest, MountStatus, QueueStatus},
 };
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::net::UnixStream;
 
-pub async fn run(_config_path: &Path, once: bool) -> Result<()> {
-    let socket = default_runtime_socket();
+pub async fn run(config_path: &Path, once: bool) -> Result<()> {
+    let socket = crate::config_io::load(config_path)?.daemon.socket_path();
 
     if once {
         let status = fetch_status(&socket).await?;
@@ -54,25 +51,8 @@ async fn fetch_status_within(socket: &Path, limit: Duration) -> Result<DaemonSta
 }
 
 async fn fetch_status_inner(socket: &Path) -> Result<DaemonStatus> {
-    let mut stream = UnixStream::connect(socket).await.with_context(|| format!(
-        "daemon is not running (no socket at {}); start with stratosyncd",
-        socket.display()
-    ))?;
-    stream.write_all(b"{\"op\":\"status\"}\n").await?;
-    stream.shutdown().await?;
-
-    let (rd, _) = stream.into_split();
-    let mut reader = BufReader::new(rd);
-    let mut line = String::new();
-    reader.read_line(&mut line).await?;
-
-    let resp: IpcResponse = serde_json::from_str(line.trim())
-        .context("malformed IPC response")?;
-    if !resp.ok {
-        anyhow::bail!("daemon error: {}", resp.error.unwrap_or_default());
-    }
-    let data = resp.data.ok_or_else(|| anyhow::anyhow!("empty data"))?;
-    Ok(serde_json::from_value(data)?)
+    let status = IpcRequest { op: "status".into(), resolve: None };
+    Ok(serde_json::from_value(crate::ipc_client::request(socket, &status).await?)?)
 }
 
 // ── Plain-text --once output ─────────────────────────────────────────────────
