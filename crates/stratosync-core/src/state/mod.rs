@@ -1977,7 +1977,7 @@ mod tests {
 
     // ── Change token tests ───────────────────────────────────────────────
 
-    async fn setup_db_with_mount() -> (StateDb, u32, Inode) {
+    pub(super) async fn setup_db_with_mount() -> (StateDb, u32, Inode) {
         let db = StateDb::in_memory().unwrap();
         db.migrate().await.unwrap();
         let mount_id = db.upsert_mount(
@@ -3710,5 +3710,16 @@ mod transfer_state_tests {
         let e = get(&db, i).await;
         assert_eq!((e.remote_path.as_str(), e.cache_path.as_deref()), ("z/a", Some(Path::new("/c/é/a"))));
         assert_eq!(get(&db, other).await.remote_path, "d2");
+    }
+
+    /// Taking an unknown status for "not downloaded" could discard edits.
+    #[tokio::test]
+    async fn unreadable_rows_are_errors() {
+        let (db, m, root) = super::tests::setup_db_with_mount().await;
+        db.raw_conn().await.execute_batch("PRAGMA ignore_check_constraints=ON; UPDATE file_index SET status='bogus'").unwrap();
+        assert!(db.get_by_inode(root).await.unwrap_err().to_string().contains("status"));
+        assert!(db.snapshot_remote_index(m).await.is_err());
+        db.raw_conn().await.execute_batch("DROP TABLE cache_lru").unwrap();
+        assert!(db.is_pinned(root).await.is_err());
     }
 }

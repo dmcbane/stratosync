@@ -469,4 +469,11 @@ mod folder_tests {
         assert_eq!(names, ["a/a", "a/b"]);
         assert!(parse_propfind_list("a", "/dav/a", "<html></html>").is_err(), "not an empty folder");
     }
+
+    #[test]
+    fn unreadable_answers_are_errors() {
+        assert!(parse_propfind_single("a", "<html>login</html>").is_err());
+        let x = "<D:response><D:href>/a</D:href><D:getcontentlength>12x</D:getcontentlength></D:response>";
+        assert!(parse_propfind_single("a", x).is_err(), "not an empty file");
+    }
 }
