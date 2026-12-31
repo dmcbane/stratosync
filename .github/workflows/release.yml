@@ -122,10 +122,12 @@ jobs:
           # ordering for a beta vs the eventual final release.
           RPM_VERSION="${VERSION//-/\~}"
 
-          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS,BUILDROOT}
+          mkdir -p rpmbuild/{BUILD,RPMS,SOURCES,SPECS,SRPMS}
 
-          # Create the installed file tree directly in BUILDROOT
-          BROOT="rpmbuild/BUILDROOT/stratosync-${RPM_VERSION}-1.${RPM_ARCH}"
+          # Stage the installed file tree; the spec's %install copies it into
+          # the buildroot. Don't pre-populate BUILDROOT: rpm 4.20+ picks its
+          # own path under BUILD and ignores it.
+          BROOT="$(pwd)/rpm-stage"
           mkdir -p "$BROOT/usr/bin"
           mkdir -p "$BROOT/usr/lib/systemd/user"
           mkdir -p "$BROOT/usr/share/nautilus-python/extensions"
@@ -144,6 +146,11 @@ jobs:
           cp README.md CHANGELOG.md "$BROOT/usr/share/doc/stratosync/"
 
           cat > rpmbuild/SPECS/stratosync.spec << 'SPEC'
+          # Prebuilt binaries: skip debuginfo and stripping, which would run
+          # the host's strip on cross-compiled files.
+          %global debug_package %{nil}
+          %global __os_install_post %{nil}
+
           Name:           stratosync
           Version:        VERSION_PLACEHOLDER
           Release:        1
@@ -156,6 +163,10 @@ jobs:
           Stratosync provides a FUSE3 virtual filesystem backed by rclone,
           supporting 70+ cloud storage providers with on-demand hydration,
           automatic upload, and conflict-safe bidirectional sync.
+
+          %install
+          mkdir -p %{buildroot}
+          cp -a %{stage_dir}/. %{buildroot}/
 
           %files
           /usr/bin/stratosyncd
@@ -175,6 +186,7 @@ jobs:
 
           rpmbuild --define "_topdir $(pwd)/rpmbuild" \
                    --define "_rpmdir $(pwd)/rpmbuild/RPMS" \
+                   --define "stage_dir $BROOT" \
                    --target "${RPM_ARCH}" \
                    -bb rpmbuild/SPECS/stratosync.spec
 
