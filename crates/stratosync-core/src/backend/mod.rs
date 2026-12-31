@@ -177,30 +177,6 @@ fn parse_rclone_error(stderr: &str) -> String {
     }
 }
 
-/// Parse the bytes-uploaded value from a single line of `rclone --stats=1s
-/// --stats-one-line` output. Returns `None` for lines that aren't
-/// transfer-progress lines (rclone emits other log lines too — debug,
-/// info about the transfer plan, errors).
-///
-/// Supports two formats:
-/// 1. **JSON-log mode** (active when rclone is invoked with
-///    `--use-json-log`, which we always do). Each line is a JSON
-///    envelope; periodic stats lines have a top-level `stats.bytes`
-///    field with the bytes-so-far count. The visible `msg` string
-///    *does NOT* include the literal "Transferred:" prefix in this
-///    mode — rclone strips it. We rely on `stats.bytes` instead.
-///    This was the regression that made beta.5/beta.6 in-flight
-///    progress always read 0 in production: the parser was looking
-///    for a "Transferred:" substring that never appears in JSON-log
-///    mode.
-/// 2. **Plain-text mode** (rclone without --use-json-log). Lines
-///    look like:
-///      `Transferred:   	    1.234 MiB / 5.678 MiB, 22%, 100 KiB/s, ETA 1m`
-///      `2026/05/07 12:34:56 INFO  : Transferred:   1 MiB / 1 MiB, ...`
-///      `Transferred:        0 / 0 Bytes, -, 0 B/s, ETA -`
-///    We extract the first quantity (left of the `/`), reusing the
-///    project's `parse_size` so byte/KiB/MiB/GiB/TiB units are
-///    handled the same way as the rest of the config pipeline.
 /// `(stats.bytes, stats.totalBytes)` from a JSON-log stats line.
 fn parse_json_stats(line: &str) -> Option<(u64, Option<u64>)> {
     let parsed: serde_json::Value = serde_json::from_str(line.trim()).ok()?;
@@ -221,6 +197,34 @@ fn stderr_line_shows_liveness(line: &str, last_bytes: &mut Option<u64>) -> bool 
     changed || total.is_some_and(|t| t > 0 && bytes >= t)
 }
 
+/// Parse the bytes-uploaded value from a single line of `rclone --stats=1s
+/// --stats-one-line` output. Returns `None` for lines that aren't
+/// transfer-progress lines (rclone emits other log lines too — debug,
+/// info about the transfer plan, errors).
+///
+/// Supports two formats:
+/// 1. **JSON-log mode** (active when rclone is invoked with
+///    `--use-json-log`, which we always do). Each line is a JSON
+///    envelope; periodic stats lines have a top-level `stats.bytes`
+///    field with the bytes-so-far count. The visible `msg` string
+///    *does NOT* include the literal "Transferred:" prefix in this
+///    mode — rclone strips it. We rely on `stats.bytes` instead.
+///    This was the regression that made beta.5/beta.6 in-flight
+///    progress always read 0 in production: the parser was looking
+///    for a "Transferred:" substring that never appears in JSON-log
+///    mode.
+/// 2. **Plain-text mode** (rclone without --use-json-log). Lines
+///    look like:
+///
+///    ```text
+///    Transferred:        1.234 MiB / 5.678 MiB, 22%, 100 KiB/s, ETA 1m
+///    2026/05/07 12:34:56 INFO  : Transferred:   1 MiB / 1 MiB, ...
+///    Transferred:        0 / 0 Bytes, -, 0 B/s, ETA -
+///    ```
+///
+///    We extract the first quantity (left of the `/`), reusing the
+///    project's `parse_size` so byte/KiB/MiB/GiB/TiB units are
+///    handled the same way as the rest of the config pipeline.
 pub(crate) fn parse_rclone_progress_line(line: &str) -> Option<u64> {
     let trimmed = line.trim_start();
     if trimmed.starts_with('{') {
@@ -503,11 +507,10 @@ impl RcloneBackend {
                 if lower.contains("didn't match") || lower.contains("sourcemd5") {
                     warn!("ETag conflict detected: {msg}");
                     Err(SyncError::Conflict { local: None, remote: Some(msg) })
-                } else if lower.contains("invalid_grant") || lower.contains("token")
-                       && (lower.contains("expired") || lower.contains("revoked"))
+                } else if lower.contains("invalid_grant") || (lower.contains("token")
+                       && (lower.contains("expired") || lower.contains("revoked")))
+                       || lower.contains("403") || lower.contains("permission denied")
                 {
-                    Err(SyncError::PermissionDenied(msg))
-                } else if lower.contains("403") || lower.contains("permission denied") {
                     Err(SyncError::PermissionDenied(msg))
                 } else if lower.contains("timeout") || lower.contains("deadline")
                        || lower.contains("connection refused") || lower.contains("dns")
@@ -663,9 +666,8 @@ impl RcloneBackend {
                     Err(SyncError::Conflict { local: None, remote: Some(msg) })
                 } else if lower.contains("invalid_grant") || (lower.contains("token")
                        && (lower.contains("expired") || lower.contains("revoked")))
+                       || lower.contains("403") || lower.contains("permission denied")
                 {
-                    Err(SyncError::PermissionDenied(msg))
-                } else if lower.contains("403") || lower.contains("permission denied") {
                     Err(SyncError::PermissionDenied(msg))
                 } else if lower.contains("timeout") || lower.contains("deadline")
                        || lower.contains("connection refused") || lower.contains("dns")
@@ -1014,7 +1016,7 @@ mod parse_progress_tests {
         let line = "Transferred:   	    1.234 MiB / 5.678 MiB, 22%, 100 KiB/s, ETA 1m";
         let n = parse_rclone_progress_line(line).unwrap();
         // 1.234 * 2^20 = 1_293_942.784, truncated to u64 → 1_293_942
-        assert!(n >= 1_290_000 && n <= 1_295_000, "got {n}");
+        assert!((1_290_000..=1_295_000).contains(&n), "got {n}");
     }
 
     #[test]
@@ -1079,7 +1081,7 @@ mod parse_progress_tests {
         let line = "Transferred:   2.5 GiB / 10 GiB, 25%, 50 MiB/s, ETA 2m30s";
         let n = parse_rclone_progress_line(line).unwrap();
         // 2.5 GiB ≈ 2_684_354_560
-        assert!(n >= 2_684_000_000 && n <= 2_685_000_000, "got {n}");
+        assert!((2_684_000_000..=2_685_000_000).contains(&n), "got {n}");
     }
 
     #[test]
@@ -1320,7 +1322,7 @@ pub mod mock {
             if let Some(err) = inner.delta_error.take() {
                 return Err(err);
             }
-            let changes: Vec<RemoteChange> = inner.pending_changes.drain(..).collect();
+            let changes: Vec<RemoteChange> = std::mem::take(&mut inner.pending_changes);
             inner.change_token += 1;
             Ok((changes, format!("mock-token-{}", inner.change_token)))
         }

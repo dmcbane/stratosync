@@ -59,7 +59,7 @@ impl SyncStatus {
         }
     }
 
-    pub fn from_str(s: &str) -> Option<Self> {
+    pub fn from_db_str(s: &str) -> Option<Self> {
         match s {
             "remote"    => Some(Self::Remote),
             "hydrating" => Some(Self::Hydrating),
@@ -167,7 +167,7 @@ impl TryFrom<RcloneLsJsonEntry> for RemoteMetadata {
 
     fn try_from(e: RcloneLsJsonEntry) -> Result<Self, Self::Error> {
         let mtime = chrono::DateTime::parse_from_rfc3339(&e.mod_time)
-            .map(|dt| SystemTime::from(dt))
+            .map(SystemTime::from)
             .unwrap_or(SystemTime::UNIX_EPOCH);
 
         // Prefer SHA-1 or MD5 as a stable content identifier; fall back to

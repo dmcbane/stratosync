@@ -111,11 +111,9 @@ impl Default for MetricsConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 #[serde(rename_all = "lowercase")]
-pub enum LogLevel { Trace, Debug, Info, Warn, Error }
-
-impl Default for LogLevel { fn default() -> Self { Self::Info } }
+pub enum LogLevel { Trace, Debug, #[default] Info, Warn, Error }
 
 impl LogLevel {
     pub fn as_str(&self) -> &'static str {

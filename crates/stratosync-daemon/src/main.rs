@@ -390,12 +390,12 @@ async fn main() -> Result<()> {
             .args(["-u", &path.to_string_lossy()])
             .status()
             .ok()
-            .map_or(false, |s| s.success())
+            .is_some_and(|s| s.success())
         || std::process::Command::new("fusermount")
             .args(["-u", &path.to_string_lossy()])
             .status()
             .ok()
-            .map_or(false, |s| s.success());
+            .is_some_and(|s| s.success());
         if !unmounted {
             warn!(path = %path.display(), "unmount failed — FUSE thread may hang");
         }
@@ -412,6 +412,15 @@ async fn main() -> Result<()> {
     }
     info!("stratosyncd stopped");
     Ok(())
+}
+
+fn init_logging(cfg: &Config) {
+    let filter = EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| EnvFilter::new(cfg.daemon.log_level.as_str()));
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(fmt::layer().with_target(true).with_thread_names(true))
+        .init();
 }
 
 #[cfg(test)]
@@ -439,13 +448,4 @@ mod tests {
         let result = h.join().expect("thread must not panic");
         assert_eq!(result, 42);
     }
-}
-
-fn init_logging(cfg: &Config) {
-    let filter = EnvFilter::try_from_default_env()
-        .unwrap_or_else(|_| EnvFilter::new(cfg.daemon.log_level.as_str()));
-    tracing_subscriber::registry()
-        .with(filter)
-        .with(fmt::layer().with_target(true).with_thread_names(true))
-        .init();
 }

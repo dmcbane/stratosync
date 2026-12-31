@@ -122,7 +122,7 @@ mod tests {
         config::SyncConfig,
         ipc::{DaemonStatus, PollerStatus},
         state::{NewFileEntry, StateDb},
-        types::{FileKind, SyncStatus, FUSE_ROOT_INODE},
+        types::{FileKind, SyncStatus},
         Backend,
     };
 

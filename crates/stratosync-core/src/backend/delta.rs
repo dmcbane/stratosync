@@ -188,7 +188,7 @@ impl GoogleDriveDelta {
         token: &str,
     ) -> Result<Option<(String, Vec<String>)>, SyncError> {
         let resp = self.client
-            .get(&format!("{GDRIVE_FILES_URL}/{file_id}"))
+            .get(format!("{GDRIVE_FILES_URL}/{file_id}"))
             .bearer_auth(token)
             .query(&[("fields", "name,parents")])
             .send()
@@ -394,7 +394,7 @@ impl DeltaProvider for GoogleDriveDelta {
 
             let mtime = file.modified_time.as_deref()
                 .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                .map(|dt| SystemTime::from(dt))
+                .map(SystemTime::from)
                 .unwrap_or(SystemTime::UNIX_EPOCH);
 
             let meta = RemoteMetadata {
@@ -574,6 +574,7 @@ impl OneDriveDelta {
     ///   - `/drive/root:/Documents/Sub`               — default drive
     ///   - `/drives/{drive_id}/root:/Documents/Sub`   — specific drive
     ///     (SharePoint, business OneDrive with a `drive_id`)
+    ///
     /// Both must collapse to the same relative path. Pre-fix we only
     /// handled the first form; items from the second slipped through
     /// and got stored with the raw `drives/{id}/root:/…` path. Since
@@ -602,28 +603,27 @@ impl OneDriveDelta {
         let name = item.name.as_ref()?;
 
         // Build the full path from parentReference.path + name
-        let parent_path = match item.parent_reference.as_ref() {
-            Some(pr) => {
-                let raw = pr.path.as_deref().unwrap_or("");
-                match strip_onedrive_root_prefix(raw) {
-                    Some(rest) => rest,
-                    None => {
-                        warn!(
-                            raw_path  = %raw,
-                            id        = %item.id,
-                            name      = %name,
-                            deleted   = item.deleted.is_some(),
-                            is_folder = item.folder.is_some(),
-                            is_file   = item.file.is_some(),
-                            "OneDrive parentReference.path has unrecognized \
-                             shape; skipping item — rclone poller will \
-                             pick it up on its next cycle if it's real",
-                        );
-                        return None;
-                    }
+        let parent_path = {
+            // No parentReference means the root item itself.
+            let pr = item.parent_reference.as_ref()?;
+            let raw = pr.path.as_deref().unwrap_or("");
+            match strip_onedrive_root_prefix(raw) {
+                Some(rest) => rest,
+                None => {
+                    warn!(
+                        raw_path  = %raw,
+                        id        = %item.id,
+                        name      = %name,
+                        deleted   = item.deleted.is_some(),
+                        is_folder = item.folder.is_some(),
+                        is_file   = item.file.is_some(),
+                        "OneDrive parentReference.path has unrecognized \
+                         shape; skipping item — rclone poller will \
+                         pick it up on its next cycle if it's real",
+                    );
+                    return None;
                 }
             }
-            None => return None, // root item itself
         };
 
         let full_path = if parent_path.is_empty() {
@@ -809,7 +809,7 @@ impl DeltaProvider for OneDriveDelta {
 
                 let mtime = item.last_modified_date_time.as_deref()
                     .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
-                    .map(|dt| SystemTime::from(dt))
+                    .map(SystemTime::from)
                     .unwrap_or(SystemTime::UNIX_EPOCH);
 
                 let etag = item.file.as_ref()
@@ -875,8 +875,8 @@ struct OneDriveItem {
 
     /// Optional because Microsoft Graph occasionally omits this field on
     /// delta-channel items — observed live on a real account, where a
-    /// page of ~25 items contained one stub with `id` + `createdDateTime`
-    /// + `parentReference` and no `name`. Treating it as required failed
+    /// page of ~25 items contained one stub with `id`, `createdDateTime`
+    /// and `parentReference` but no `name`. Treating it as required failed
     /// the *entire* page (one nameless item kills 1000 good ones), so the
     /// whole sync stalled. We now skip nameless items in the per-item
     /// loop instead — they couldn't be meaningfully processed anyway,

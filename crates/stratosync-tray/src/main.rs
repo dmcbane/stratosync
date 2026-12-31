@@ -26,9 +26,7 @@ const UPLOAD_DEGRADED_THRESHOLD: u32 = 3;
 #[derive(Clone, Default)]
 struct MountStatus {
     name:       String,
-    enabled:    bool,
     cache_used: u64,
-    cache_quota: u64,
     syncing:    u64,   // dirty + uploading count
     conflicts:  u64,
     pinned:     u64,
@@ -68,12 +66,10 @@ struct GlobalStatus {
 
 impl GlobalStatus {
     fn icon_name(&self) -> &'static str {
-        // Order matters: a "stalled download" or active conflict is louder
-        // than a normal in-flight sync. Conflicts win over hydration so a
-        // user with both still gets the conflict-aware menu first.
-        if self.mounts.iter().any(|m| m.conflicts > 0) {
-            "dialog-warning"
-        } else if self.mounts.iter().any(|m| m.is_degraded()) {
+        // Order matters: a stalled transfer or active conflict is louder
+        // than a normal in-flight sync. Both use the same icon; `tooltip`
+        // is what ranks conflicts above stalls.
+        if self.mounts.iter().any(|m| m.conflicts > 0 || m.is_degraded()) {
             "dialog-warning"
         } else if self.mounts.iter().any(|m| m.syncing > 0) {
             "sync-synchronizing"
@@ -140,8 +136,6 @@ fn poll_mount(mount: &stratosync_core::config::MountConfig) -> MountStatus {
     let db_path = default_data_dir().join(format!("{}.db", mount.name));
     let mut ms = MountStatus {
         name: mount.name.clone(),
-        enabled: mount.enabled,
-        cache_quota: mount.cache_quota_bytes().unwrap_or(0),
         ..Default::default()
     };
 
@@ -386,7 +380,7 @@ mod tests {
     use super::*;
 
     fn mount(name: &str) -> MountStatus {
-        MountStatus { name: name.into(), enabled: true, mounted: true, ..Default::default() }
+        MountStatus { name: name.into(), mounted: true, ..Default::default() }
     }
 
     #[test]

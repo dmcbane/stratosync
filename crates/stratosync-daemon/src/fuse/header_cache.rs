@@ -126,7 +126,7 @@ mod tests {
     #[tokio::test]
     async fn read_header_returns_none_when_request_exceeds_header() {
         let dir = tempfile::tempdir().unwrap();
-        write_header(dir.path(), 7, &vec![0u8; 64]).await.unwrap();
+        write_header(dir.path(), 7, &[0u8; 64]).await.unwrap();
 
         // 32 + 64 = 96, past the 64-byte header.
         let got = read_header(dir.path(), 7, 32, 64).await.unwrap();

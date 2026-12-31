@@ -24,6 +24,10 @@ pub struct RemoteSnapshot {
 
 // ── DB wrapper ────────────────────────────────────────────────────────────────
 
+/// One listed child of a remote directory:
+/// `(name, remote_path, kind, size, mtime, etag)`.
+pub type RemoteChildRow = (String, String, FileKind, u64, SystemTime, Option<String>);
+
 /// Thread-safe wrapper around a SQLite connection.
 ///
 /// We use a single writer connection (WAL mode) shared behind a Mutex.
@@ -175,7 +179,7 @@ impl StateDb {
         &self,
         mount_id:   u32,
         parent:     Inode,
-        entries:    &[(String, String, FileKind, u64, SystemTime, Option<String>)],
+        entries:    &[RemoteChildRow],
     ) -> Result<()> {
         self.batch_upsert_remote_files_gen(mount_id, parent, entries, 0).await
     }
@@ -185,7 +189,7 @@ impl StateDb {
         &self,
         mount_id:       u32,
         parent:         Inode,
-        entries:        &[(String, String, FileKind, u64, SystemTime, Option<String>)],
+        entries:        &[RemoteChildRow],
         poll_generation: u64,
     ) -> Result<()> {
         // Process in chunks to avoid holding the mutex for too long
@@ -1290,7 +1294,7 @@ impl VersionSource {
             Self::Manual      => "manual",
         }
     }
-    pub fn from_str(s: &str) -> Self {
+    pub fn from_db_str(s: &str) -> Self {
         match s {
             "before_poll"  => Self::BeforePoll,
             "after_upload" => Self::AfterUpload,
@@ -1318,7 +1322,7 @@ fn row_to_entry(r: &rusqlite::Row<'_>) -> rusqlite::Result<FileEntry> {
     };
 
     let status_str: String = r.get(9)?;
-    let status = SyncStatus::from_str(&status_str).unwrap_or(SyncStatus::Remote);
+    let status = SyncStatus::from_db_str(&status_str).unwrap_or(SyncStatus::Remote);
 
     Ok(FileEntry {
         inode:      r.get::<_, i64>(0)? as u64,
@@ -1396,6 +1400,7 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 // ── Tests ─────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
+#[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
 
@@ -2654,7 +2659,7 @@ impl StateDb {
                     inode:  r.get::<_, i64>(1)? as u64,
                     etag:   r.get(2)?,
                     size:   r.get::<_, i64>(3)? as u64,
-                    status: SyncStatus::from_str(&status_str).unwrap_or(SyncStatus::Remote),
+                    status: SyncStatus::from_db_str(&status_str).unwrap_or(SyncStatus::Remote),
                 },
             ))
         })?;
@@ -2922,7 +2927,7 @@ impl StateDb {
                 recorded_at: r.get(4)?,
                 file_size:   r.get::<_, i64>(5)? as u64,
                 etag:        r.get(6)?,
-                source:      VersionSource::from_str(&r.get::<_, String>(7)?),
+                source:      VersionSource::from_db_str(&r.get::<_, String>(7)?),
             })
         })?
         .filter_map(|r| r.ok())

@@ -7,17 +7,15 @@ use std::sync::Arc;
 use std::future::Future;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use dashmap::DashMap;
-use libc::c_int;
-use tokio::sync::{oneshot, RwLock};
+use tokio::sync::RwLock;
 
 use stratosync_core::{
     ipc::{CacheStatus, DaemonStatus, HydrationStatus, MountStatus, PollerStatus, QueueStatus},
     state::StateDb,
-    types::{Inode, SyncStatus},
+    types::SyncStatus,
 };
 
-use crate::fuse::HydrationTracker;
+use crate::fuse::{HydrationTracker, HydrationWaiters};
 use crate::sync::UploadQueue;
 
 /// A single mount's live handles. Cheap to clone (all Arcs).
@@ -30,7 +28,7 @@ pub struct MountHandle {
     pub db:                Arc<StateDb>,
     pub upload_queue:      Arc<UploadQueue>,
     pub poller_state:      Arc<RwLock<PollerStatus>>,
-    pub hydration_waiters: Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), c_int>>>>>,
+    pub hydration_waiters: HydrationWaiters,
     pub hydration_tracker: HydrationTracker,
 }
 

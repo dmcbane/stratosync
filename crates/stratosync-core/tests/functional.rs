@@ -14,7 +14,7 @@ use std::time::SystemTime;
 
 use stratosync_core::{
     backend::mock::MockBackend,
-    state::{NewFileEntry, RemoteSnapshot, StateDb},
+    state::{NewFileEntry, StateDb},
     types::{FileKind, Inode, RemoteChange, RemoteMetadata, SyncError, SyncStatus, FUSE_ROOT_INODE},
     Backend,
 };
@@ -1331,7 +1331,7 @@ async fn tombstone_does_not_cross_mounts() {
 #[tokio::test]
 async fn poller_skips_tombstoned_files_in_batch() {
     // Simulates the poller's in-memory tombstone check pattern
-    let (db, mid, root) = setup().await;
+    let (db, mid, _root) = setup().await;
 
     // Create tombstones
     db.insert_tombstone(mid, "deleted.txt", 300).await.unwrap();
@@ -1341,7 +1341,7 @@ async fn poller_skips_tombstoned_files_in_batch() {
     let tombstones = db.active_tombstones(mid).await.unwrap();
 
     // Simulate filtering remote entries
-    let remote_paths = vec![
+    let remote_paths = [
         "alive.txt",
         "deleted.txt",         // exact tombstone match
         "deleted_dir/child.txt", // under tombstoned dir

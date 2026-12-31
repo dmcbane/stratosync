@@ -3,7 +3,10 @@ name        = "stratosync-tray"
 description = "stratosync system tray indicator"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [[bin]]
 name = "stratosync-tray"
@@ -20,3 +23,6 @@ tracing-subscriber.workspace = true
 anyhow.workspace = true
 bytesize.workspace = true
 toml.workspace     = true
+
+[lints]
+workspace = true

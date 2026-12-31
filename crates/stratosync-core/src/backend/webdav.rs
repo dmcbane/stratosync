@@ -361,10 +361,10 @@ fn extract_xml_value(xml: &str, tag: &str) -> Option<String> {
 fn parse_http_date(s: &str) -> Option<SystemTime> {
     // Common format: "Sun, 06 Nov 1994 08:49:37 GMT"
     chrono::DateTime::parse_from_rfc2822(s).ok()
-        .map(|dt| SystemTime::from(dt))
+        .map(SystemTime::from)
         .or_else(|| {
             // Try ISO 8601 format (some WebDAV servers use it)
             chrono::DateTime::parse_from_rfc3339(s).ok()
-                .map(|dt| SystemTime::from(dt))
+                .map(SystemTime::from)
         })
 }

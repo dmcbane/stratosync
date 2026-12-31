@@ -99,7 +99,7 @@ pub struct ActiveUpload {
 
 fn default_attempt() -> u32 { 1 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 pub struct PollerStatus {
     /// "delta" or "full-listing"
     pub mode:                  String,
@@ -108,19 +108,6 @@ pub struct PollerStatus {
     pub consecutive_failures:  u32,
     pub current_interval_secs: u64,
     pub last_error:            Option<String>,
-}
-
-impl Default for PollerStatus {
-    fn default() -> Self {
-        Self {
-            mode:                  String::new(),
-            last_poll_unix:        None,
-            next_poll_unix:        None,
-            consecutive_failures:  0,
-            current_interval_secs: 0,
-            last_error:            None,
-        }
-    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
@@ -280,7 +267,7 @@ mod tests {
 
     #[test]
     fn response_ok_serializes_without_error_field() {
-        let value = serde_json::to_value(&sample_status()).unwrap();
+        let value = serde_json::to_value(sample_status()).unwrap();
         let resp = IpcResponse::ok(value);
         let json = serde_json::to_string(&resp).unwrap();
         assert!(json.contains("\"ok\":true"));

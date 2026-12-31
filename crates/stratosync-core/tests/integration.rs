@@ -213,7 +213,6 @@ async fn db_upsert_remote_file_preserves_dirty() {
 async fn db_lru_eviction_candidates_skips_pinned() {
     let (db, mid) = fresh_db().await;
     let root = insert_root(&db, mid).await;
-    let quota = 100u64;
 
     let inode_a = db.insert_file(&file_entry(mid, root, "a.bin")).await.unwrap();
     let inode_b = db.insert_file(&file_entry(mid, root, "b.bin")).await.unwrap();
@@ -402,7 +401,7 @@ fn sync_status_roundtrip() {
         SyncStatus::Dirty,  SyncStatus::Uploading,  SyncStatus::Stale,
         SyncStatus::Conflict,
     ] {
-        let roundtripped = SyncStatus::from_str(s.as_str()).unwrap();
+        let roundtripped = SyncStatus::from_db_str(s.as_str()).unwrap();
         assert_eq!(roundtripped, s);
     }
 }

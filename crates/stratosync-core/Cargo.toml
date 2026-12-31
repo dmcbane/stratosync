@@ -3,7 +3,10 @@ name        = "stratosync-core"
 description = "Core types, backend abstraction, and state DB for stratosync"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
+authors.workspace = true
+repository.workspace = true
 
 [dependencies]
 tokio.workspace       = true
@@ -16,7 +19,6 @@ rusqlite.workspace    = true
 chrono.workspace      = true
 tracing.workspace     = true
 dirs.workspace        = true
-bytesize.workspace    = true
 libc.workspace        = true
 reqwest.workspace     = true
 sha2.workspace        = true
@@ -27,3 +29,6 @@ base64 = "0.23.1"
 [dev-dependencies]
 rusqlite = { version = "0.31", features = ["bundled"] }
 tempfile = "3"
+
+[lints]
+workspace = true

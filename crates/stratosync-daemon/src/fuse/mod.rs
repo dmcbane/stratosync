@@ -6,7 +6,7 @@ pub mod write_ops;
 
 use std::ffi::OsStr;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::sync::atomic::AtomicU64;
 use std::time::SystemTime;
@@ -30,6 +30,11 @@ use stratosync_core::{
     state::{NewFileEntry, StateDb}, types::*, GlobSet,
 };
 use crate::sync::upload_queue::{UploadQueue, UploadTrigger};
+
+/// Callers blocked on an in-progress hydration, keyed by inode. Each is
+/// woken with the hydration's outcome (an errno on failure).
+pub type HydrationWaiters =
+    Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>;
 
 /// In-memory bookkeeping for the dashboard's in-flight hydrations panel.
 ///
@@ -97,7 +102,7 @@ pub struct StratoFs {
     pub rt:                Handle,
     pub open_files:        Arc<DashMap<u64, OpenFile>>,
     pub next_fh:           Arc<AtomicU64>,
-    pub hydration_waiters: Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>,
+    pub hydration_waiters: HydrationWaiters,
     pub hydration_tracker: HydrationTracker,
     /// Bandwidth schedule gating background prefetch (see
     /// `transfer_window` config). User-initiated `open()` always
@@ -159,7 +164,7 @@ fn entry_to_attr(e: &FileEntry) -> FileAttr {
     let size = if e.kind == FileKind::File { e.cache_size.unwrap_or(e.size) } else { e.size };
     let mtime = e.mtime;
     FileAttr {
-        ino: e.inode, size, blocks: (size + 511) / 512,
+        ino: e.inode, size, blocks: size.div_ceil(512),
         atime: mtime, mtime, ctime: mtime, crtime: mtime, kind,
         perm: if e.kind == FileKind::Directory { 0o755 } else { 0o644 },
         nlink: 1,
@@ -225,9 +230,9 @@ fn errno(e: &SyncError) -> libc::c_int {
 }
 
 pub async fn hydrate_if_needed(
-    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &PathBuf,
+    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &Path,
     inode: Inode,
-    waiters: &Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>,
+    waiters: &HydrationWaiters,
     tracker: &HydrationTracker,
     base_store: &Arc<BaseStore>, sync_config: &Arc<SyncConfig>,
 ) -> Result<(), SyncError> {
@@ -272,8 +277,8 @@ pub async fn hydrate_if_needed(
 }
 
 async fn do_hydrate(
-    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &PathBuf,
-    waiters: &Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>,
+    db: &Arc<StateDb>, backend: &Arc<dyn Backend>, cache_dir: &Path,
+    waiters: &HydrationWaiters,
     tracker: &HydrationTracker,
     entry: &FileEntry,
     base_store: &Arc<BaseStore>, sync_config: &Arc<SyncConfig>,
@@ -562,10 +567,7 @@ async fn populate_directory(
         }
         let full_path = write_ops::join_remote(&dir.remote_path, &child.name);
         // Skip tombstoned entries
-        if tombstones.iter().any(|t| full_path == *t || full_path.starts_with(&format!("{t}/"))) {
-            return false;
-        }
-        true
+        !tombstones.iter().any(|t| full_path == *t || full_path.starts_with(&format!("{t}/")))
     }).map(|child| {
         let kind = if child.is_dir { FileKind::Directory } else { FileKind::File };
         let full_path = write_ops::join_remote(&dir.remote_path, &child.name);
@@ -630,7 +632,7 @@ fn spawn_prefetch_child_dirs(
 fn spawn_prefetch_small_files(
     db: Arc<StateDb>, backend: Arc<dyn Backend>, mid: u32, parent_inode: Inode,
     cache_dir: PathBuf,
-    waiters: Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>,
+    waiters: HydrationWaiters,
     tracker: HydrationTracker,
     base_store: Arc<BaseStore>, sync_config: Arc<SyncConfig>,
     download_window: Option<TransferWindow>,
@@ -1067,22 +1069,22 @@ impl Filesystem for StratoFs {
                         // *within* the header range never trigger this:
                         // they're satisfied by a one-shot range download
                         // and (below) cached for next time.
-                        if !read_within_header && fe.status == SyncStatus::Remote {
-                            if db.set_status(ino, SyncStatus::Hydrating).await.is_ok() {
-                                let (db2, be2, cd2, w2) = (
-                                    Arc::clone(&db), Arc::clone(&backend),
-                                    cache_dir.clone(), Arc::clone(&waiters),
-                                );
-                                let tr2 = tracker.clone();
-                                let (bs2, sc2) = (Arc::clone(&base_store), Arc::clone(&sync_config));
-                                tokio::spawn(async move {
-                                    let entry = match db2.get_by_inode(ino).await {
-                                        Ok(Some(e)) => e,
-                                        _ => return,
-                                    };
-                                    let _ = do_hydrate(&db2, &be2, &cd2, &w2, &tr2, &entry, &bs2, &sc2).await;
-                                });
-                            }
+                        if !read_within_header && fe.status == SyncStatus::Remote
+                            && db.set_status(ino, SyncStatus::Hydrating).await.is_ok()
+                        {
+                            let (db2, be2, cd2, w2) = (
+                                Arc::clone(&db), Arc::clone(&backend),
+                                cache_dir.clone(), Arc::clone(&waiters),
+                            );
+                            let tr2 = tracker.clone();
+                            let (bs2, sc2) = (Arc::clone(&base_store), Arc::clone(&sync_config));
+                            tokio::spawn(async move {
+                                let entry = match db2.get_by_inode(ino).await {
+                                    Ok(Some(e)) => e,
+                                    _ => return,
+                                };
+                                let _ = do_hydrate(&db2, &be2, &cd2, &w2, &tr2, &entry, &bs2, &sc2).await;
+                            });
                         }
 
                         // Still hydrating — try range download for this read
@@ -1377,7 +1379,7 @@ pub fn mount(
     upload_queue: Arc<UploadQueue>,
     base_store: Arc<BaseStore>, sync_config: Arc<SyncConfig>,
     cfg: FuseConfig, rt: Handle,
-    hydration_waiters: Arc<DashMap<Inode, Vec<oneshot::Sender<Result<(), libc::c_int>>>>>,
+    hydration_waiters: HydrationWaiters,
     hydration_tracker: HydrationTracker,
     download_window: Option<TransferWindow>,
     ignore: Arc<GlobSet>,

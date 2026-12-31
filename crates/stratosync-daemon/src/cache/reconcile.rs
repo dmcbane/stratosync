@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn nested_user_dirs_named_bases_or_meta_are_NOT_reserved() {
+    fn nested_user_dirs_named_bases_or_meta_are_not_reserved() {
         // is_reserved_subdir only matches direct children of cache_root.
         let cache = std::path::Path::new("/cache/gdrive");
         assert!(is_reserved_subdir(

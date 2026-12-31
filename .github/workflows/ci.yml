@@ -37,8 +37,22 @@ jobs:
         run: cargo test --workspace
 
       - name: Clippy
-        run: cargo clippy --workspace -- -D warnings
-        continue-on-error: true  # advisory until codebase is clippy-clean
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+  msrv:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install system dependencies
+        run: sudo apt-get update && sudo apt-get install -y libfuse3-dev pkg-config
+
+      # Keep in sync with `rust-version` in Cargo.toml.
+      - name: Install minimum supported Rust
+        uses: dtolnay/rust-toolchain@1.85
+
+      - name: Check
+        run: cargo check --workspace --all-targets --locked
 
   packaging:
     runs-on: ubuntu-latest

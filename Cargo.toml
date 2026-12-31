@@ -10,9 +10,16 @@ resolver = "2"
 [workspace.package]
 version     = "0.13.0-beta.22"
 edition     = "2021"
+rust-version = "1.85"
 authors     = ["Dale McBane"]
 license     = "MIT OR Apache-2.0"
 repository  = "https://github.com/dmcbane/stratosync"
+
+[workspace.lints.clippy]
+# The sync engine threads many independent handles (db, backend, trackers,
+# channels) through free functions; bundling them only to satisfy the lint
+# would obscure what each function actually uses.
+too_many_arguments = "allow"
 
 [workspace.dependencies]
 tokio               = { version = "1",       features = ["full"] }
