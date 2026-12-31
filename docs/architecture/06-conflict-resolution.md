@@ -208,28 +208,24 @@ Directory-level conflicts (e.g., same directory deleted remotely while files wer
 
 ## Conflict Resolution CLI
 
-The `stratosync conflicts` command lists all conflict files, and four subcommands resolve them:
+`stratosync conflicts` lists the files that wait for a decision, then the conflict
+copies. These commands take the path of the file or of its copy:
 
 ```
-$ stratosync conflicts
-Mount: gdrive
-────────────────────────────────────────────────────────────
-  CONFLICT  report.pdf
-            inode=42  size=12 KB  modified=2025-03-15 14:23 UTC
-            remote: Documents/report.pdf
-
-$ stratosync conflicts keep-local  ~/GoogleDrive/Documents/report.pdf
-$ stratosync conflicts keep-remote ~/GoogleDrive/Documents/report.pdf
-$ stratosync conflicts merge       ~/GoogleDrive/Documents/report.pdf
-$ stratosync conflicts diff        ~/GoogleDrive/Documents/report.pdf
+$ stratosync conflicts diff    ~/GoogleDrive/Documents/report.pdf
+$ stratosync conflicts resolve ~/GoogleDrive/Documents/report.pdf --keep mine|cloud|both
+$ stratosync conflicts merge   ~/GoogleDrive/Documents/notes.md
 $ stratosync conflicts cleanup [--dry-run]
 ```
 
-- **keep-local**: uploads the local cached version, deletes the `.conflict.*` sibling
-- **keep-remote**: downloads the remote version, deletes the `.conflict.*` sibling
-- **merge**: attempts 3-way merge via `git merge-file` using the base version
-  store; on conflict markers, writes them to the file for manual editing
-- **diff**: shows a unified diff between local and remote versions
+- **resolve**: asks the daemon to keep one version or both. After both were kept,
+  the file has the cloud version and the copy has yours: `mine` puts the copy's
+  content into the file, `cloud` deletes the copy. `keep-local` and `keep-remote`
+  are short for these.
+- **merge**: 3-way merge via `git merge-file` with the base version store. If
+  edits overlap, the file is left alone and a draft is saved in
+  `~/.local/share/stratosync/merges/`.
+- **diff**: unified diff from the cloud version to yours
 - **cleanup**: walks `.stratosync-conflicts/` and drops siblings whose content
   is byte-equal to the canonical file (the common case after a transient
   false-positive). Has a stat-based fast path before the byte-compare and
@@ -240,9 +236,14 @@ $ stratosync conflicts cleanup [--dry-run]
 
 ## Design: resolve now or later
 
-**Status: proposed, not implemented.** Today the remote version always takes
-the file's name, the local version becomes a conflict copy, and the user is
-told afterwards. This design asks first.
+**Status: the first step works since 0.15.0**, if you turn it on with
+`on_conflict = "ask"`: conflicts wait, and `stratosync conflicts resolve`
+settles them. A plain notification says so. Buttons in the notification,
+grouping, reminders, and the lists in the tray and dashboard don't exist yet;
+see [Order of work](#order-of-work).
+
+By default (`keep_both`) the remote version still takes the file's name, the
+local version becomes a conflict copy, and the user is told afterwards.
 
 ### What the user sees
 
@@ -270,7 +271,7 @@ Text files that merge cleanly are still merged without asking when
 ```toml
 [daemon.sync]
 on_conflict = "ask"               # or "keep_both": today's behaviour
-conflict_reminder = "24h"         # "0" turns reminders off
+conflict_reminder = "24h"         # not implemented yet; "0" turns reminders off
 conflict_copy_max_size = "2 GiB"  # larger files get no safety copy; "0": none do
 ```
 
@@ -280,7 +281,11 @@ stratosync conflicts resolve PATH --keep mine|cloud|both
 stratosync conflicts resolve --all --keep both
 ```
 
-`keep-local`, `keep-remote` and `merge` stay as shorthands.
+`keep-local` and `keep-remote` are shorthands for `--keep mine` and `--keep
+cloud`. `merge` combines text versions. If edits overlap it doesn't touch the
+file: it saves a draft with both versions and prints the commands to finish.
+These also work on conflicts where both versions were kept: "mine" is then the
+conflict copy.
 
 ### Rules
 
@@ -303,22 +308,14 @@ stratosync conflicts resolve --all --keep both
 ### State
 
 The original row gets status `conflict` and keeps its `cache_path`. That
-separates it from the row of a conflict *copy*, which has none. Details go in
-a new table:
+separates it from the row of a conflict *copy*, which has none. Details are in
+the tables `conflicts` and `expiring_copies`; see
+[04-state-db.md](04-state-db.md#conflicts-and-expiring_copies-migration-0016).
 
-```sql
-CREATE TABLE conflicts (
-    inode        INTEGER PRIMARY KEY REFERENCES file_index(inode) ON DELETE CASCADE,
-    base_etag    TEXT,              -- version the local edit started from
-    remote_etag  TEXT,              -- cloud version shown to the user;
-    remote_size  INTEGER,           --   NULL etag: deleted in the cloud
-    remote_mtime INTEGER,
-    copy_path    TEXT,              -- in .stratosync-conflicts/; NULL: too large
-    copy_stale   INTEGER NOT NULL DEFAULT 0, -- 1: copy is older than the file
-    detected_at  INTEGER NOT NULL,
-    reminded_at  INTEGER            -- NULL: not asked yet
-);
-```
+A conflict belongs to a **name**, not to a file's inode. Many programs save by
+deleting or renaming the old file and putting a new one in its place. So when a
+waiting file disappears, its conflict is kept for 5 seconds without a file. A
+new file with that name takes it over and waits in turn.
 
 Every part of the daemon has to respect the waiting state:
 
@@ -330,15 +327,10 @@ Every part of the daemon has to respect the waiting state:
 | Poller | Update `conflicts.remote_*` only. If the cloud now has the same bytes as the local file, close the conflict. |
 | Deleted in the cloud | Keep the local file; record it as "deleted there". |
 | Eviction, `cache clear` | Skip: this may be the newest version. |
-| Rename | Allowed. The cloud file keeps its old name until the choice is made. |
+| Rename | Keeps both: your version becomes a normal new file with the new name, and the cloud version comes back under the old one. |
 | Delete | Counts as choosing "keep cloud", so the file comes back. See below. |
+| Something else gets the name | Refused with "busy": a folder, or a file that isn't downloaded. |
 | Replaced by a rename, as many programs save | An edit, not a delete. |
-
-Already in place since 0.13.0-beta.23: the poller, full-listing cleanup and
-eviction leave `conflict` rows alone. Before that, a waiting file would have
-become `stale` and been overwritten by the next open. **Still missing:** a
-write currently turns any row `dirty`, which would upload over the cloud
-version, so this must change before `conflict` rows may hold local content.
 
 ### Deleting a waiting file
 
@@ -360,23 +352,26 @@ The file comes back after a few seconds, not at once: some programs save by
 deleting the file and creating it again. A new file with the same name in that
 time is an edit, and the conflict keeps waiting. Deleting a whole folder with
 waiting files in it fails with "directory not empty" if the files are known to
-come back; several of them give one notification.
+come back.
 
 ### Applying a choice
 
-The daemon does this, as a new IPC request. The CLI, tray and notification
-only send it. (Today the CLI transfers files itself, which can race the
-daemon.)
+The daemon does this, on the IPC request `resolve`. The CLI only sends it.
 
 | Choice | Steps |
 |--------|-------|
 | Keep mine | Upload with `if_match = remote_etag`, then delete the copy. |
-| Keep cloud | Download to a temporary file, check the etag, swap it in, then delete the copy. |
+| Keep cloud | Save your version in the version history if that is on, mark the file as outdated so the next open downloads the cloud version, then delete the copy. |
 | Keep both | As "keep cloud", but leave the copy and give it its own row. This is today's result. If the copy is missing or out of date, upload it first, whatever its size, and stop if that fails. |
 
-The `conflicts` row is removed last, so an interrupted choice can be repeated.
-A failure leaves the conflict waiting and says so. "Keep mine" can keep the
-replaced cloud version through file versioning, if that is enabled.
+"Keep mine" becomes an ordinary upload. The conflict and its copy go when that
+has arrived; if the cloud version changes before, the file waits again. "Keep
+cloud" and "keep both" are refused while a program has the file open for
+writing. If the file was deleted in the cloud, "keep cloud" deletes it here and
+"keep both" does the same as "keep mine".
+
+A file that was already waiting keeps waiting if you set `on_conflict` back to
+`keep_both`.
 
 ### Notifications
 
@@ -387,15 +382,10 @@ and the CLI.
 
 ### Order of work
 
-1. State table, rules above, IPC request, CLI `resolve`; opt-in through
-   `on_conflict = "ask"`.
+1. ~~State table, rules above, IPC request, CLI `resolve`; opt-in through
+   `on_conflict = "ask"`.~~ Done in 0.15.0.
 2. Notification buttons, grouping and reminders.
 3. Tray and dashboard lists with the same four choices.
 4. Make `ask` the default.
 
-Tests needed in `tests/transfer-lab`: decide later, then restart, then each
-choice; edits while waiting; a file above the copy limit, and one that grows
-past it, with "keep both"; deleting a waiting file, also by a program that
-saves through delete and create; the cloud version changing between question and
-answer; the cloud file deleted while waiting; 50 conflicts at once; and other
-files still syncing meanwhile.
+The `ask_*` and `merge_*` scenarios in `tests/transfer-lab` test the first step.

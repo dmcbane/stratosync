@@ -125,16 +125,43 @@ bandwidth window. The daemon must be running. Files that are already synced
 are reported as such; files that aren't hydrated, are stale, or are in
 conflict are refused.
 
-### `conflicts` — see and resolve conflict siblings
+### `conflicts` — see and resolve conflicts
 
 ```bash
 stratosync conflicts                                     # list everything
 stratosync conflicts cleanup [--dry-run]                 # drop byte-equal siblings
-stratosync conflicts keep-local  ~/Drive/path/file.md    # keep your version
-stratosync conflicts keep-remote ~/Drive/path/file.md    # keep remote version
-stratosync conflicts merge       ~/Drive/path/file.md    # 3-way merge via git merge-file
-stratosync conflicts diff        ~/Drive/path/file.md    # unified diff
+stratosync conflicts diff    ~/Drive/path/file.md        # show the differences
+stratosync conflicts resolve ~/Drive/path/file.md --keep mine    # or: cloud, both
+stratosync conflicts resolve --all --keep both           # every waiting file
+stratosync conflicts merge   ~/Drive/path/file.md        # combine two text versions
 ```
+
+`keep-local PATH` and `keep-remote PATH` are short for `--keep mine` and `--keep
+cloud`. The daemon must be running to resolve a conflict.
+
+A file changed both here and in the cloud normally keeps the cloud version, and
+yours becomes a `.conflict.` copy next to it. To decide yourself, add this to the
+config and restart the daemon (new in 0.15.0, and little tested so far):
+
+```toml
+[daemon.sync]
+on_conflict = "ask"
+```
+
+The file then keeps your version and you can go on editing it, but nothing is
+uploaded over the cloud version until you decide. Meanwhile:
+
+- A safety copy of your version is kept in the cloud. Files over
+  `conflict_copy_max_size` (2 GiB) don't get one; `stratosync conflicts` says so.
+- If you delete the file, the cloud version comes back after a few seconds.
+  Delete it again to remove it everywhere.
+- If you rename it, your version becomes a new file and the cloud version comes
+  back under the old name.
+- `--keep` is refused if the cloud version changed again since you were asked.
+  Look at the new version, then repeat it.
+
+If overlapping edits keep `merge` from finishing, it leaves the file alone, saves
+a draft with both versions and prints the commands to finish.
 
 Conflict siblings live under `.stratosync-conflicts/` on the remote, so they
 don't pollute the user-visible namespace. `cleanup` is the post-incident
@@ -393,7 +420,7 @@ the operation. Persistent failures show up as poller errors in the logs.
 **Conflicts piling up under `.stratosync-conflicts/`.** Run
 `stratosync conflicts cleanup --dry-run` first; it auto-drops siblings that
 are byte-equal to the canonical file. For real divergence, use
-`stratosync conflicts merge|keep-local|keep-remote`.
+`stratosync conflicts merge` or `stratosync conflicts resolve`.
 
 **Cache full / `ENOSPC`.** LRU eviction runs at 90 % of `cache_quota`. If
 you're consistently near quota, raise it or pin less aggressively.

@@ -36,6 +36,8 @@
     <li><strong>0.14.0 changes a lot of the sync code.</strong> It has passed its automatic tests, but has had very little everyday use yet. Large transfers and changes made on other devices were also tested on a real Google Drive account. On OneDrive, listing was checked on a real account, but picking up renames and deletions made on other devices has only automatic tests.</li>
     <li><strong>0.14.0 has only been tried with Google Drive and a personal OneDrive.</strong> Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and Google shared drives should work, but we haven't tried this version with them.</li>
     <li><strong>0.14.0 has only been run on an Ubuntu-based x86_64 system.</strong> We haven't tried its ARM64 builds, or its Fedora and Arch packages.</li>
+    <li><strong>Up to 0.14.0, resolving a conflict can delete your version.</strong> After a conflict, the file has the cloud version and yours is in the <code>.conflict.</code> copy next to it. <code>stratosync conflicts keep-local</code>, <code>merge</code> and the same choices in file manager menus use the wrong one, then delete the copy. Until 0.15.0 is released, open the copy and save what you need from it by hand.</li>
+    <li><strong>Deciding conflicts yourself is new in 0.15.0.</strong> It's off unless you set <code>on_conflict = "ask"</code>, and has only had automatic tests so far.</li>
     <li><strong>The first start can take a while.</strong> Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes made on other devices don't show up until it's done, and a restart begins the listing again.</li>
     <li><strong>Google Drive allows several files with the same name in one folder.</strong> Stratosync shows only one of them. The others stay safe in the cloud.</li>
     <li><strong>OneDrive's Personal Vault can't be opened.</strong> It's locked for all other programs.</li>
@@ -319,6 +321,7 @@
 <span class="cmd">stratosync</span> conflicts
 <span class="cmd">stratosync</span> conflicts cleanup [--dry-run]
 <span class="cmd">stratosync</span> conflicts merge ~/Drive/notes.md
+<span class="cmd">stratosync</span> conflicts resolve ~/Drive/notes.md <span class="flag">--keep</span> mine|cloud|both
 
 <span class="comment"># File version history</span>
 <span class="cmd">stratosync</span> versions list    ~/Drive/notes.md

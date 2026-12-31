@@ -27,6 +27,9 @@ upload_debounce_ms       = 2000   # wait 2s after last write before uploading
 upload_close_debounce_ms = 500    # wait 0.5s after close
 text_conflict_strategy   = "keep_both"    # or "merge"
 text_extensions          = ["md", "txt", "rs", "py", "toml", "yaml", "json"]
+on_conflict              = "keep_both"    # or "ask": wait for your decision
+conflict_copy_max_size   = "2 GiB"        # with "ask": larger files get no safety copy
+                                          # in the cloud while they wait; "0": none do
 
 [daemon.metrics]
 enabled     = false                # opt-in; serve GET /metrics when true

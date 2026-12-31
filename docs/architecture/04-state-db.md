@@ -245,6 +245,56 @@ The hydration and upload sides are independent. A success resets only its own
 so the most recent error stays visible after recovery. A mount with no row is
 healthy.
 
+### `conflicts` and `expiring_copies` (migration 0016)
+
+Files that wait for the user's decision, with `on_conflict = "ask"`. See
+[06-conflict-resolution.md](06-conflict-resolution.md#design-resolve-now-or-later).
+
+```sql
+CREATE TABLE conflicts (
+    id           INTEGER PRIMARY KEY,
+    mount_id     INTEGER NOT NULL REFERENCES mounts(id),
+    inode        INTEGER UNIQUE REFERENCES file_index(inode) ON DELETE CASCADE,
+
+    -- Only while there is no file at that name.
+    parent_inode INTEGER REFERENCES file_index(inode) ON DELETE CASCADE,
+    name         TEXT,
+    detached_at  INTEGER,
+    deleted      INTEGER NOT NULL DEFAULT 0,  -- 1: by a delete, 0: by a rename
+    base_hash    TEXT,                        -- base version, handed on
+    base_size    INTEGER,
+
+    -- The cloud version the user was told about, as `stat` reports it.
+    remote_etag  TEXT,
+    remote_size  INTEGER NOT NULL DEFAULT 0,
+    remote_mtime INTEGER NOT NULL DEFAULT 0,
+    remote_gone  INTEGER NOT NULL DEFAULT 0,
+
+    -- Safety copy in .stratosync-conflicts/. Up to date if copied = edits.
+    copy_path    TEXT    NOT NULL,
+    edits        INTEGER NOT NULL DEFAULT 1,
+    copied       INTEGER,
+
+    detected_at  INTEGER NOT NULL DEFAULT (unixepoch()),
+    asked_at     INTEGER,                     -- NULL: the user must be told
+    recheck      INTEGER NOT NULL DEFAULT 0,  -- 1: the cloud reported a change
+
+    CHECK ((inode IS NULL) = (parent_inode IS NOT NULL AND name IS NOT NULL))
+);
+CREATE UNIQUE INDEX idx_conflicts_name ON conflicts(parent_inode, name) WHERE inode IS NULL;
+
+-- Safety copies nobody needs any more, and when to delete them.
+CREATE TABLE expiring_copies (
+    mount_id  INTEGER NOT NULL REFERENCES mounts(id),
+    path      TEXT    NOT NULL,
+    delete_at INTEGER NOT NULL,
+    PRIMARY KEY (mount_id, path)
+);
+```
+
+A trigger adds the copy of every removed conflict to `expiring_copies`, 30 days
+ahead. Settling a conflict usually deletes or keeps the copy before that.
+
 ### `schema_migrations`
 
 ```sql
@@ -326,6 +376,11 @@ Current migrations (each opens a per-mount DB):
 | 0009 | `0009_mount_health_upload.sql` | Upload-failure columns on `mount_health` |
 | 0010 | `0010_file_cache_path_invariant.sql` | Resets `cached`/`dirty`/`uploading` file rows with no `cache_path`; triggers that reject new ones |
 | 0011 | `0011_clear_stale_upload_health.sql` | Clears `mount_health` upload failures left by the pre-0010 bug |
+| 0012 | `0012_local_change_at.sql` | `file_index.local_change_at`: when a file was last changed or renamed here |
+| 0013 | `0013_full_listing_due.sql` | Marks mounts that must be listed in full again |
+| 0014 | `0014_repair_paths.sql` | Corrects stored paths |
+| 0015 | `0015_item_id_prefix.sql` | Corrects the form of stored OneDrive item ids |
+| 0016 | `0016_conflicts.sql` | `conflicts` and `expiring_copies` — see above |
 
 Migrations must be idempotent and forward-only (no down migrations for
 production use).

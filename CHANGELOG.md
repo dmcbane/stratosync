@@ -4,6 +4,40 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.15.0] - not released yet
+
+### Added
+
+- **Decide conflicts yourself.** With `on_conflict = "ask"` in `[daemon.sync]`, a
+  file changed both here and in the cloud keeps your version and waits until you
+  choose. Nothing in the cloud is overwritten meanwhile. Off by default.
+- `stratosync conflicts resolve PATH --keep mine|cloud|both`, and `resolve --all
+  --keep both`. `stratosync conflicts` lists waiting files first.
+- `conflict_copy_max_size` (default 2 GiB): waiting files up to this size get a
+  safety copy in the cloud.
+
+### Changed
+
+- The daemon must be running for `conflicts resolve`, `keep-local`,
+  `keep-remote` and `merge`. It carries out the choice, so it can't get in the
+  way of running transfers any more.
+- `conflicts merge` no longer writes conflict markers into the file. It saves a
+  draft and prints the commands to finish.
+- The database is changed. To be able to go back, stop the service and copy
+  `~/.local/share/stratosync` before you update.
+
+### Fixed
+
+- **`conflicts keep-local` and `merge` could delete your version.** After a
+  conflict the file has the cloud version and yours is in the `.conflict.` copy.
+  Both commands took the file's content for yours, then deleted the copy.
+  `diff` compared the wrong versions too.
+- A program saving a file through a temporary file could get an I/O error, and
+  lose the edit, if a poll happened at that moment.
+- A file changed in the cloud reported the size of the outdated local copy, so
+  a longer new version could be read cut off.
+- `dashboard` and `cache clear` ignored `daemon.socket` in the config.
+
 ## [0.14.0] - 2026-12-31
 
 The first release since 0.13.0-beta.22. It has everything from beta.23 to
