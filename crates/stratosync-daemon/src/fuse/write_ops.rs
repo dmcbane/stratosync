@@ -512,7 +512,7 @@ pub fn safe_cache_path(cache_dir: &Path, remote_path: &str) -> Result<PathBuf, l
     let check_dir = if candidate.exists() {
         match candidate.canonicalize() {
             Ok(p) => p,
-            Err(_) => return Err(libc::EIO),
+            Err(e) => return Err(io_error(e)),
         }
     } else {
         let parent = candidate.parent().unwrap_or(cache_dir);

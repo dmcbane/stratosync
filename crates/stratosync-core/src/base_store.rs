@@ -122,17 +122,15 @@ impl BaseStore {
         }
 
         // NUL-byte check on first 512 bytes
-        if let Ok(mut f) = std::fs::File::open(path) {
-            let mut buf = vec![0u8; 512];
-            if let Ok(n) = f.read(&mut buf) {
-                if buf[..n].contains(&0) {
-                    return false;
-                }
+        let mut buf = vec![0u8; 512];
+        match std::fs::File::open(path).and_then(|mut f| f.read(&mut buf)) {
+            Ok(n) => !buf[..n].contains(&0),
+            Err(e) => {
+                // Merging a binary file as text would ruin it.
+                tracing::warn!(?path, "can't tell whether this is text, so no merge: {e}");
+                false
             }
         }
-        // If we can't read the file, let the caller handle it downstream
-
-        true
     }
 
     /// Return the base directory path (for diagnostics/GC).

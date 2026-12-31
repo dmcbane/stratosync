@@ -537,6 +537,7 @@ async fn do_hydrate(h: &Hydrator, entry: &FileEntry) -> Result<(), SyncError> {
                     warn!(inode = entry.inode, "failed to reset status after hydration error: {e}");
                 }
             }
+            warn!(inode = entry.inode, path = %entry.remote_path, "download failed: {err}");
             // Surface the failure for the dashboard / tray. Best-effort:
             // if the write fails, we'd rather lose a health update than
             // mask the underlying error from the read path.
