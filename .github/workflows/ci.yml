@@ -39,3 +39,11 @@ jobs:
       - name: Clippy
         run: cargo clippy --workspace -- -D warnings
         continue-on-error: true  # advisory until codebase is clippy-clean
+
+  packaging:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Test PKGBUILD pkgver
+        run: bash contrib/packaging/aur/test_pkgver.sh
