@@ -436,8 +436,9 @@ pub async fn handle_rename(
         ops.push("rename", &entry.remote_path, Some(&new_remote)).await.map_err(db_errno("rename"))?;
     }
 
+    let mut replaces = None;
     if let Some(d) = &dest {
-        db.delete_entry(d.inode).await.map_err(db_errno("rename"))?;
+        replaces = db.take_entry(d.inode).await.map_err(db_errno("rename"))?;
         super::header_cache::invalidate_header(cache_dir, d.inode).await;
         if let Some(cp) = &d.cache_path {
             if let Err(e) = tokio::fs::remove_file(cp).await {
@@ -479,8 +480,7 @@ pub async fn handle_rename(
     db.rename_entry(entry.inode, new_parent, new_name, &new_remote, cache_path.as_deref()).await
         .map_err(db_errno("rename"))?;
     if !in_cloud {
-        let replaces = dest.as_ref().and_then(|d| d.etag.as_deref());
-        db.set_base_etag(mount_id, &new_remote, replaces).await.map_err(db_errno("rename"))?;
+        db.set_base_etag(mount_id, &new_remote, replaces.as_deref()).await.map_err(db_errno("rename"))?;
     }
     Ok(())
 }

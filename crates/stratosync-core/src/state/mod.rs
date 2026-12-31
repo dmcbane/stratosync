@@ -1881,6 +1881,7 @@ const MIGRATIONS: &[(&str, &str)] = &[
     ("0012", include_str!("migrations/0012_local_change_at.sql")),
     ("0013", include_str!("migrations/0013_full_listing_due.sql")),
     ("0014", include_str!("migrations/0014_repair_paths.sql")),
+    ("0015", include_str!("migrations/0015_item_id_prefix.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -1919,6 +1920,31 @@ fn run_migrations(conn: &Connection) -> Result<()> {
 #[allow(clippy::items_after_test_module)]
 mod tests {
     use super::*;
+
+    /// beta.28 stored OneDrive ids as rclone writes them, `drive#item`.
+    #[tokio::test]
+    async fn drive_prefixes_are_removed_from_item_ids() {
+        for prefixed in [true, false] {
+            let (db, mid, root) = setup_db_with_mount().await;
+            let mut rows = vec![];
+            // `b` was renamed from `a` and reported under its short id since.
+            let ids = if prefixed { ["D#D!1", "D!1", "D#D!2"] } else { ["x", "y", "z"] };
+            for (name, id) in ["a", "b", "c"].into_iter().zip(ids) {
+                rows.push(db.upsert_remote_file_by_id_or_path(mid, root, name, name, FileKind::File, 1,
+                    SystemTime::now(), None, Some(id), 0).await.unwrap());
+            }
+            db.set_full_listing_due(mid, false).await.unwrap();
+            db.conn.lock().await.execute("DELETE FROM schema_migrations WHERE version='0015'", []).unwrap();
+            db.migrate().await.unwrap();
+            let mut got = vec![];
+            for i in rows { got.push(db.get_item_id(i).await.unwrap()); }
+            let want = if prefixed { [None, Some("D!1"), Some("D!2")] } else { [Some("x"), Some("y"), Some("z")] };
+            assert_eq!(got, want.map(|w| w.map(str::to_owned)));
+            // Changes may have been missed meanwhile. Not on other mounts:
+            // listing a huge drive takes an hour.
+            assert_eq!(db.full_listing_due(mid).await.unwrap(), prefixed);
+        }
+    }
 
     /// An older version renamed a folder but not the paths of what is in it.
     #[tokio::test]
@@ -3081,6 +3107,18 @@ impl StateDb {
         let conn = self.conn.lock().await;
         conn.execute("DELETE FROM file_index WHERE inode=?1", params![inode as i64])?;
         Ok(())
+    }
+
+    /// Delete a row that something else replaces, and return the cloud
+    /// version it stood for at that very moment: an upload of it may have
+    /// ended since the row was last read.
+    pub async fn take_entry(&self, inode: Inode) -> Result<Option<String>> {
+        let conn = self.conn.lock().await;
+        let etag = conn.query_row(
+            "DELETE FROM file_index WHERE inode=?1 RETURNING etag",
+            params![inode as i64], |r| r.get::<_, Option<String>>(0),
+        ).optional()?;
+        Ok(etag.flatten())
     }
 
     pub async fn rename_entry(

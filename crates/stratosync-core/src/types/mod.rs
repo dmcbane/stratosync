@@ -202,9 +202,9 @@ impl TryFrom<RcloneLsJsonEntry> for RemoteMetadata {
             // same value for both is a transitional convenience —
             // backends with real etags get to keep them, and item_id
             // still serves rename detection.
-            // rclone gives a shortcut as `target\tshortcut`; changes are
-            // reported for the shortcut.
-            item_id:   e.id.map(|id| id.rsplit('\t').next().unwrap_or(&id).to_owned()),
+            // rclone gives a shortcut as `target\tshortcut` and a OneDrive
+            // item as `drive#item`; changes are reported with the last part.
+            item_id:   e.id.map(|id| id.rsplit(['\t', '#']).next().unwrap_or(&id).to_owned()),
         })
     }
 }

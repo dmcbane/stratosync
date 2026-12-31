@@ -4,6 +4,17 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.13.0-beta.29] - 2026-12-31
+
+### Fixed
+
+- **OneDrive: renames and deletions made elsewhere were missed after a full
+  listing**, which works since beta.28. It stored item ids in another form than
+  the change feed uses. Stored ids are corrected once, and the affected mounts
+  are listed again.
+- Another way to get a conflict with yourself: an upload that ended in the
+  middle of a rename over the same file.
+
 ## [0.13.0-beta.28] - 2026-12-31
 
 ### Fixed

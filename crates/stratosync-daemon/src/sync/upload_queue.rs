@@ -657,6 +657,8 @@ async fn run_upload(
     if db.get_by_inode(inode).await?.is_none() {
         // Replaced while uploading: this is the version the new file replaces.
         // First of all, as the size may differ if rclone read the new file.
+        // If a rename is under way, wait until the new row is there.
+        let _rename = ops.hold().await;
         db.set_base_etag(mount_id, &entry.remote_path, meta.etag.as_deref()).await?;
         return Ok(Uploaded::Done);
     }
@@ -934,6 +936,43 @@ mod tests {
         assert_eq!(upload.await.unwrap().unwrap(), Uploaded::Done);
         let row = db.get_by_inode(new).await.unwrap().unwrap();
         assert_eq!((row.etag.as_deref(), row.status), (Some("mock-5"), SyncStatus::Dirty));
+    }
+
+    /// The same, but the upload ends in the middle of the rename: the old
+    /// row is gone and the new one not there yet.
+    #[tokio::test]
+    async fn upload_ending_during_a_rename_leaves_the_right_base() {
+        let (db, mid, old) = make_db_with_inode("/doc", 3).await;
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("doc");
+        std::fs::write(&cache, b"old").unwrap();
+        let root = stratosync_core::types::FUSE_ROOT_INODE;
+        db.rename_entry(old, root, "doc", "/doc", Some(&cache)).await.unwrap();
+        db.set_status(old, SyncStatus::Dirty).await.unwrap();
+
+        let mock = stratosync_core::backend::mock::MockBackend::default();
+        let (started, go) = mock.hold_uploads();
+        let backend: Arc<dyn Backend> = Arc::new(mock);
+        let ops = RemoteOps::new(mid, Arc::clone(&db), Arc::clone(&backend));
+        let (db2, ops2, bases) = (Arc::clone(&db), Arc::clone(&ops), dir.path().join(".bases"));
+        let upload = tokio::spawn(async move {
+            run_upload(old, mid, &db2, &backend, &Arc::new(BaseStore::new(bases).unwrap()),
+                &Arc::new(SyncConfig::default()), 0, mpsc::channel(8).0, &ops2, &OpenTable::default()).await
+        });
+        started.notified().await;
+        let renaming = ops.hold().await;
+        assert_eq!(db.take_entry(old).await.unwrap(), None);
+        go.notify_one();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let new = db.insert_file(&NewFileEntry {
+            mount_id: mid, parent: root, name: "doc".into(), remote_path: "/doc".into(),
+            kind: FileKind::File, size: 5, mtime: SystemTime::now(), etag: Some("before".into()),
+            status: SyncStatus::Dirty, cache_path: Some(cache), cache_size: Some(5),
+        }).await.unwrap();
+        drop(renaming);
+
+        assert_eq!(upload.await.unwrap().unwrap(), Uploaded::Done);
+        assert_eq!(db.get_by_inode(new).await.unwrap().unwrap().etag.as_deref(), Some("mock-3"));
     }
 
     /// A rename moves the local file and then updates the row. An upload

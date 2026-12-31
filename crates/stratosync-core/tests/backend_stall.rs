@@ -241,3 +241,18 @@ async fn full_listing_fails_if_a_folder_cannot_be_read() {
         assert!(be.list_recursive("/").await.is_err(), "{line}");
     }
 }
+
+/// Changes are matched to rows by id, so a listing must give the same id as
+/// the change feed. rclone puts the drive (OneDrive) or the target of a
+/// shortcut (Google) in front of it.
+#[tokio::test]
+async fn listed_ids_are_those_of_the_change_feed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let script = write_fake_rclone(tmp.path(), r#"#!/usr/bin/env bash
+e() { printf '{"Path":"%s","Name":"%s","Size":1,"ModTime":"2024-11-29T12:01:53Z","IsDir":false,"ID":"%s"}' "$1" "$1" "$2"; }
+echo "[$(e a 'D#D!s1'),$(e b 'target\tshortcut'),$(e c '1AbC_-d')]"
+"#);
+    let be = RcloneBackend::with_binary("fake:/", &script);
+    let ids: Vec<_> = be.list_recursive("/").await.unwrap().into_iter().map(|m| m.item_id.unwrap()).collect();
+    assert_eq!(ids, ["D!s1", "shortcut", "1AbC_-d"]);
+}

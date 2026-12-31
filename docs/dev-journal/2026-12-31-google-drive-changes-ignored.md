@@ -39,3 +39,9 @@ combined with an advancing token is data loss, never "skip and carry on".
 didn't move the children's paths. Migration 0014 rebuilds such paths from the
 tree. This only showed up by rehearsing the update on a copy of a real
 database: old data holds states the current code can no longer create.
+
+**Follow-up (beta.29):** The first full OneDrive listing that succeeded
+(beta.28 leaves out the locked Personal Vault) replaced every item id with
+rclone's `drive#item`, while the change feed says `item`. Nothing failed; rows
+just stopped matching. Compare ids, not only paths, when checking a listing
+against the change feed, for each provider.
