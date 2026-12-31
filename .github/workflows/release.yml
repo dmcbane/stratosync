@@ -76,6 +76,12 @@ jobs:
       # ── Package: .deb ──
       - name: Build .deb package
         run: |
+          # `~` sorts before the final release in dpkg; with `-`,
+          # 0.13.0-beta.1 would count as newer than 0.13.0. The file name
+          # keeps `-` because GitHub rewrites `~` in asset names.
+          VERSION="${{ steps.version.outputs.version }}"
+          DEB_VERSION="${VERSION//-/\~}"
+
           mkdir -p deb-root/usr/bin
           mkdir -p deb-root/usr/lib/systemd/user
           mkdir -p deb-root/usr/share/nautilus-python/extensions
@@ -92,7 +98,7 @@ jobs:
 
           cat > deb-root/DEBIAN/control << CTRL
           Package: stratosync
-          Version: ${{ steps.version.outputs.version }}
+          Version: ${DEB_VERSION}
           Section: utils
           Priority: optional
           Architecture: ${{ matrix.arch }}
