@@ -120,6 +120,17 @@ section + section { padding-top: 0; }
   color: var(--text-dim); margin-bottom: 2rem; font-size: .95rem;
 }
 
+/* ── Notice ───────────────────────────────────────────────────────────── */
+.notice {
+  width: calc(100% - 2rem); max-width: var(--max-w);
+  margin: 1.5rem auto 0; padding: 1rem 1.5rem;
+  background: var(--bg-card); border: 1px solid var(--orange);
+  border-left-width: 6px; border-radius: 8px; font-size: .92rem;
+}
+.notice strong { color: var(--heading); }
+.notice ul { padding-left: 1.25rem; margin: .75rem 0; }
+.notice li { margin-bottom: .35rem; }
+
 /* ── Feature grid ─────────────────────────────────────────────────────── */
 .features { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 1rem; }
 .feature-card {

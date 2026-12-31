@@ -1,5 +1,27 @@
 # stratosync
 
+<!-- Notice: remove from here -->
+
+> [!WARNING]
+> **Stratosync is below version 1.0, so expect beta quality.** Keep a separate backup of anything you can't replace. Before you try it:
+>
+> - **0.14.0 changes a lot of the sync code.** It has passed its automatic tests and tests on real accounts, but has had very little everyday use yet.
+> - **Only Google Drive and personal OneDrive accounts have had real use.** Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and
+>   Google shared drives should work, but we haven't tried this version with them.
+> - **It has only been used on an Ubuntu-based x86_64 system.** We don't know of anyone who has used the ARM64 builds, or the Fedora and Arch
+>   packages, for real yet.
+> - **The first start can take a while.** Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes
+>   made on other devices don't show up until it's done, and a restart begins the listing again.
+> - **Google Drive allows several files with the same name in one folder.** Stratosync shows only one of them. The others stay safe in the cloud.
+> - **OneDrive's Personal Vault can't be opened.** It's locked for all other programs.
+> - **Local copies aren't encrypted.** Files you open are kept in `~/.cache/stratosync` as they are.
+>
+> Does it work for you, or doesn't it? [Please tell us](https://github.com/dmcbane/stratosync/issues), with your cloud service, your Linux distribution, the output of
+> `stratosync --version` and what you did. Reports that something works help too. Logs (`stratosync daemon logs`) contain file names, so check them
+> before you post them.
+
+<!-- to here -->
+
 **A first-class Linux cloud sync daemon** — on-demand virtual filesystem, multi-backend, conflict-aware.
 
 Stratosync brings the OneDrive/Google Drive desktop experience to Linux: files appear immediately in your filesystem, data is fetched on-demand when you open a file, changes upload automatically in the background, and conflicts are preserved rather than silently destroyed.
@@ -35,7 +57,7 @@ Linux has excellent cloud sync tools, but none that provide all three: **on-dema
 
 ## Status
 
-**Beta (v0.13.0-beta.29).** Phases 1–6 are functionally complete; encrypted cache is deferred to v0.13.0+. Suitable for daily use on personal cloud storage with the usual beta caveats — back up anything irreplaceable. The daemon provides:
+**Version 0.14.0.** Phases 1–6 are functionally complete; the encrypted cache is deferred to a later version. Below 1.0, expect beta quality: see the notice at the top. The daemon provides:
 
 - On-demand FUSE3 filesystem with bidirectional sync
 - 3-way text merge for clean conflict resolution; `.conflict.*` siblings under `.stratosync-conflicts/` for everything else

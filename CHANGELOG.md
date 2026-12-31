@@ -4,6 +4,36 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-31
+
+The first release since 0.13.0-beta.22. It has everything from beta.23 to
+beta.29 below; no code has changed since beta.29. Versions no longer have a
+`-beta.N` suffix: below 1.0, expect beta quality.
+
+### Highlights
+
+- **Transfers of many or large files** no longer fail, give up after temporary
+  errors, or get the service killed for using too much memory.
+- **Google Drive: changes made elsewhere now show up.** They never did before.
+- **OneDrive accounts with a Personal Vault** can be listed in full.
+- **Fewer false conflicts**, and several ways to lose an edit are closed.
+- **Errors that used to be ignored** are now reported or handled.
+
+### Upgrading
+
+- Each mount is listed in full once after the update. That takes about an hour
+  for 300,000 files, and a restart begins it again.
+- Entries for files that are gone from the cloud are removed from the local
+  index, together with their local copies. If a mount missed changes before,
+  that can be many.
+- The database is changed. To be able to go back, stop the service and copy
+  `~/.local/share/stratosync` before you update.
+
+### Documentation
+
+- README and website start with a notice about known issues and what hasn't
+  been tried yet.
+
 ## [0.13.0-beta.29] - 2026-12-31
 
 ### Fixed

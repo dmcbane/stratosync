@@ -7,39 +7,38 @@ Release with all artifacts attached and auto-generated release notes.
 
 ## Cutting a normal release
 
-1. **Decide the version**, in Cargo SemVer form. Examples:
-   - `0.12.0` — stable
-   - `0.12.0-beta.1` — pre-release (the workflow doesn't flag it as one on GitHub)
-   - `0.12.1` — patch on top of an existing minor
+1. **Decide the version**: plain `0.MINOR.PATCH`, without `-beta.N` or other
+   suffixes. Everything below 1.0 is understood to be beta quality.
+   - `0.15.0` — new features or larger changes
+   - `0.14.1` — fixes on top of an existing minor
 
 2. **Bump the workspace version** in `Cargo.toml`:
    ```toml
    [workspace.package]
-   version = "0.12.0-beta.2"
+   version = "0.14.1"
    ```
    `cargo build` will re-resolve `Cargo.lock` automatically; commit both files.
 
 3. **Bump the source-package versions** under `contrib/packaging/`. The
    release workflow doesn't read these files, so nothing fails if they go
-   stale. Pre-releases are spelled differently in each format; for
-   `0.12.0-beta.2`:
+   stale. For `0.14.1`:
 
    | File | What to change |
    |------|----------------|
-   | `rpm/stratosync.spec` | `upstream_version` → `0.12.0-beta.2`; `Version` → `0.12.0~beta.2`; reset `Release` to `1%{?dist}`; add a `%changelog` entry |
-   | `debian/changelog` | New top entry, version `0.12.0~beta.2-1` |
-   | `aur/PKGBUILD` | `pkgver` → `0.12.0beta.2` (fallback for when no git tag is found) |
+   | `rpm/stratosync.spec` | `upstream_version` and `Version` → `0.14.1`; reset `Release` to `1%{?dist}`; add a `%changelog` entry |
+   | `debian/changelog` | New top entry, version `0.14.1-1` |
+   | `aur/PKGBUILD` | `pkgver` → `0.14.1` (fallback for when no git tag is found) |
 
    If the minimum Rust version changed, also update `BuildRequires` in the
    spec, `Build-Depends` in `debian/control`, and the `msrv` job in
    `.github/workflows/ci.yml`.
 
-4. **Close out the CHANGELOG section.** Rename
-   `## [0.12.0-beta.1] - YYYY-MM-DD` (the previous header) and add a new
-   `## [Unreleased]` block above it for the next cycle, or — if you're
-   keeping the simpler "latest in flight" pattern this repo currently uses
-   — just rename the in-flight header from `unreleased` to today's date and
-   start the next entry on top.
+4. **Close out the CHANGELOG section.** Put `## [0.14.1] - YYYY-MM-DD` below
+   `## [Unreleased]`, which stays at the top for the next cycle.
+
+   **Update the notice** at the top of `README.md` and `docs/index.html`: remove
+   what is solved or has been tried since, add new known issues. Both have the
+   same text.
 
 5. **Land the version-bump PR** through the normal review process. Don't
    tag uncommitted main.
@@ -47,18 +46,23 @@ Release with all artifacts attached and auto-generated release notes.
 6. **Tag and push** from `main` after the PR merges:
    ```bash
    git checkout main && git pull --ff-only
-   git tag -a v0.12.0-beta.2 -m "Stratosync v0.12.0-beta.2"
-   git push origin v0.12.0-beta.2
+   git tag -a v0.14.1 -m "Stratosync v0.14.1"
+   git push origin v0.14.1
    ```
 
 7. **Watch the workflow:**
    ```bash
    gh run watch $(gh run list --workflow=release.yml --limit 1 --json databaseId -q '.[0].databaseId')
    ```
-   On success (~5 minutes) the artifacts land at:
-   `https://github.com/dmcbane/stratosync/releases/tag/v0.12.0-beta.2`
+   On success the artifacts land at:
+   `https://github.com/dmcbane/stratosync/releases/tag/v0.14.1`
 
-8. **Verify** by downloading one of the artifacts on a clean box and
+8. **Write the release notes.** The generated ones only list pull requests:
+   ```bash
+   gh release edit v0.14.1 --notes-file notes.md
+   ```
+
+9. **Verify** by downloading one of the artifacts on a clean box and
    running `stratosync version` / `stratosyncd --version`. Both should
    report the new version.
 
@@ -84,10 +88,10 @@ yet (artifacts didn't get uploaded if the workflow failed early).
 
 # 2. After merge, pull and move the tag:
 git checkout main && git pull --ff-only
-git tag -d v0.12.0-beta.1                    # delete locally
-git push origin :refs/tags/v0.12.0-beta.1    # delete remotely
-git tag -a v0.12.0-beta.1 -m "Stratosync v0.12.0-beta.1"
-git push origin v0.12.0-beta.1               # re-triggers release.yml
+git tag -d v0.14.1                    # delete locally
+git push origin :refs/tags/v0.14.1    # delete remotely
+git tag -a v0.14.1 -m "Stratosync v0.14.1"
+git push origin v0.14.1               # re-triggers release.yml
 ```
 
 If a GitHub Release was already created and contains attached artifacts,
@@ -95,7 +99,7 @@ delete it via the web UI first (the `gh release delete` command works
 too), or the `softprops/action-gh-release` step will refuse to overwrite.
 
 For a release that's already been distributed, **don't move the tag** —
-cut a new patch release (e.g. `v0.12.0-beta.2`) instead. The `Cargo.toml`
+cut a new patch release (e.g. `v0.14.2`) instead. The `Cargo.toml`
 SemVer pin discipline will protect downstream consumers.
 
 ## Updating download URLs in docs
@@ -104,6 +108,3 @@ SemVer pin discipline will protect downstream consumers.
 (`releases/download/vVERSION/...`), so the links keep working after later
 releases but point at an old version until bumped. Update them as part of the
 version-bump PR; they go live once the release is published.
-
-GitHub replaces `~` with `.` in asset names, so the RPM for `0.12.0-beta.2` is
-downloaded as `stratosync-0.12.0.beta.2-1.x86_64.rpm`.

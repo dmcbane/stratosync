@@ -87,7 +87,7 @@ Shipped (Unreleased, in v0.12.0 dev cycle):
 - ~~Multiple accounts for the same provider~~ ✓ — verified already supported via per-mount isolation; documentation added
 - ~~File versioning (keep N previous versions, CLI-driven)~~ ✓ — `version_retention` config + `stratosync versions list/restore`; FUSE `.versions/` shadow tree deferred (see follow-ups below)
 
-Deferred to **v0.13.0+**:
+Deferred to a later version:
 - Encrypted caching (encrypt local cache files at rest) — significant crypto work; deserves its own release cycle
 
 ### Phase 5 follow-ups (not yet scheduled)

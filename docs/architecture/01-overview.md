@@ -13,7 +13,7 @@
 ### Non-Goals (for now)
 - Real-time collaborative editing (CRDTs, OT)
 - End-to-end encryption of content (rclone provides optional crypt remote;
-  encrypted local cache is on the v0.13.0 roadmap separately)
+  an encrypted local cache is on the roadmap separately)
 - P2P sync between local machines (use Syncthing for that)
 
 ---
