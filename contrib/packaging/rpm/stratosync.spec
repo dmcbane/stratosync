@@ -7,7 +7,7 @@ License:        MIT OR Apache-2.0
 URL:            https://github.com/dmcbane/stratosync
 Source0:        %{name}-%{version}.tar.gz
 
-BuildRequires:  rust >= 1.80
+BuildRequires:  rust >= 1.85
 BuildRequires:  cargo
 BuildRequires:  fuse3-devel
 BuildRequires:  gcc

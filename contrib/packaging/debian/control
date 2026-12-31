@@ -4,7 +4,7 @@ Priority: optional
 Maintainer: Dale McBane <noreply@example.com>
 Build-Depends: debhelper-compat (= 13),
                cargo,
-               rustc (>= 1.80),
+               rustc (>= 1.85),
                libfuse3-dev,
                pkg-config,
                cmake,
