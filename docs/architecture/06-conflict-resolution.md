@@ -271,6 +271,7 @@ Text files that merge cleanly are still merged without asking when
 [daemon.sync]
 on_conflict = "ask"               # or "keep_both": today's behaviour
 conflict_reminder = "24h"         # "0" turns reminders off
+conflict_copy_max_size = "2 GiB"  # larger files get no safety copy; "0": none do
 ```
 
 ```
@@ -287,6 +288,12 @@ stratosync conflicts resolve --all --keep both
    version to `.stratosync-conflicts/` (steps 2-3 of the algorithm above).
    A disk failure while a conflict waits then loses nothing. Edits made
    while waiting refresh this copy, using the normal upload delay.
+   Files larger than `conflict_copy_max_size` (default 2 GiB) are the
+   exception: every refresh uploads the whole file again, so until the choice
+   is made only this computer has the local version. The notification and the
+   conflict list say so. The limit is checked again at every refresh; a copy
+   that already exists is kept when the file grows past it, and is marked as
+   out of date.
 2. **Nothing else waits.** A conflict must not hold up other files.
 3. **A choice applies to what was shown.** If the cloud version changed
    again since the question was asked, don't act on the answer: show the new
@@ -306,7 +313,8 @@ CREATE TABLE conflicts (
     remote_etag  TEXT,              -- cloud version shown to the user;
     remote_size  INTEGER,           --   NULL etag: deleted in the cloud
     remote_mtime INTEGER,
-    copy_path    TEXT NOT NULL,     -- in .stratosync-conflicts/
+    copy_path    TEXT,              -- in .stratosync-conflicts/; NULL: too large
+    copy_stale   INTEGER NOT NULL DEFAULT 0, -- 1: copy is older than the file
     detected_at  INTEGER NOT NULL,
     reminded_at  INTEGER            -- NULL: not asked yet
 );
@@ -341,7 +349,7 @@ daemon.)
 |--------|-------|
 | Keep mine | Upload with `if_match = remote_etag`, then delete the copy. |
 | Keep cloud | Download to a temporary file, check the etag, swap it in, then delete the copy. |
-| Keep both | As "keep cloud", but leave the copy and give it its own row. This is today's result. |
+| Keep both | As "keep cloud", but leave the copy and give it its own row. This is today's result. If the copy is missing or out of date, upload it first, whatever its size, and stop if that fails. |
 
 The `conflicts` row is removed last, so an interrupted choice can be repeated.
 A failure leaves the conflict waiting and says so. "Keep mine" can keep the
@@ -363,12 +371,11 @@ and the CLI.
 4. Make `ask` the default.
 
 Tests needed in `tests/transfer-lab`: decide later, then restart, then each
-choice; edits while waiting; the cloud version changing between question and
+choice; edits while waiting; a file above the copy limit, and one that grows
+past it, with "keep both"; the cloud version changing between question and
 answer; the cloud file deleted while waiting; 50 conflicts at once; and other
 files still syncing meanwhile.
 
-### Open questions
+### Open question
 
-- Is refreshing the safety copy (rule 1) worth it for multi-gigabyte files,
-  or should there be a size limit above which only this computer has it?
 - Should "delete" while waiting ask, instead of meaning "keep cloud"?
