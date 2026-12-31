@@ -1,3 +1,10 @@
+stratosync (0.13.0~beta.22-1) unstable; urgency=medium
+
+  * Update to 0.13.0-beta.22; see CHANGELOG.md for details.
+  * Require Rust 1.85 to build.
+
+ -- Dale McBane <noreply@example.com>  Thu, 31 Dec 2026 12:00:00 -0500
+
 stratosync (0.11.0-1) unstable; urgency=medium
 
   * Phase 4 complete: WebDAV sidecar, Nautilus extension, tray indicator,

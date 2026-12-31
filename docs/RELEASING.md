@@ -19,31 +19,45 @@ Release with all artifacts attached and auto-generated release notes.
    ```
    `cargo build` will re-resolve `Cargo.lock` automatically; commit both files.
 
-3. **Close out the CHANGELOG section.** Rename
+3. **Bump the source-package versions** under `contrib/packaging/`. The
+   release workflow doesn't read these files, so nothing fails if they go
+   stale. Pre-releases are spelled differently in each format; for
+   `0.12.0-beta.2`:
+
+   | File | What to change |
+   |------|----------------|
+   | `rpm/stratosync.spec` | `upstream_version` → `0.12.0-beta.2`; `Version` → `0.12.0~beta.2`; reset `Release` to `1%{?dist}`; add a `%changelog` entry |
+   | `debian/changelog` | New top entry, version `0.12.0~beta.2-1` |
+   | `aur/PKGBUILD` | `pkgver` → `0.12.0beta.2` (fallback for when no git tag is found) |
+
+   If the minimum Rust version changed, also update `BuildRequires` in the
+   spec and `Build-Depends` in `debian/control`.
+
+4. **Close out the CHANGELOG section.** Rename
    `## [0.12.0-beta.1] - YYYY-MM-DD` (the previous header) and add a new
    `## [Unreleased]` block above it for the next cycle, or — if you're
    keeping the simpler "latest in flight" pattern this repo currently uses
    — just rename the in-flight header from `unreleased` to today's date and
    start the next entry on top.
 
-4. **Land the version-bump PR** through the normal review process. Don't
+5. **Land the version-bump PR** through the normal review process. Don't
    tag uncommitted main.
 
-5. **Tag and push** from `main` after the PR merges:
+6. **Tag and push** from `main` after the PR merges:
    ```bash
    git checkout main && git pull --ff-only
    git tag -a v0.12.0-beta.2 -m "Stratosync v0.12.0-beta.2"
    git push origin v0.12.0-beta.2
    ```
 
-6. **Watch the workflow:**
+7. **Watch the workflow:**
    ```bash
    gh run watch $(gh run list --workflow=release.yml --limit 1 --json databaseId -q '.[0].databaseId')
    ```
    On success (~5 minutes) the artifacts land at:
    `https://github.com/dmcbane/stratosync/releases/tag/v0.12.0-beta.2`
 
-7. **Verify** by downloading one of the artifacts on a clean box and
+8. **Verify** by downloading one of the artifacts on a clean box and
    running `stratosync version` / `stratosyncd --version`. Both should
    report the new version.
 
