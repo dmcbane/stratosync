@@ -22,7 +22,16 @@ sha256sums=('SKIP')
 
 pkgver() {
     cd stratosync
-    git describe --long --tags 2>/dev/null | sed 's/^v//;s/-/.r/;s/-/./' || echo "$pkgver"
+    # v0.13.0-beta.16-10-gabc1234 -> 0.13.0beta.16.r10.gabc1234
+    # pkgver may not contain `-`; joining `beta` directly to the version
+    # makes pacman sort it before the final release. pipefail is needed for
+    # the fallback: otherwise sed's success hides a git describe failure.
+    (
+        set -o pipefail
+        git describe --long --tags 2>/dev/null \
+            | sed -E 's/^v//;s/-([0-9]+)-(g[0-9a-f]+)$/.r\1.\2/;s/-//g' \
+            || echo "$pkgver"
+    )
 }
 
 build() {
