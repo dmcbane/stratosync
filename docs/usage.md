@@ -151,7 +151,10 @@ on_conflict = "ask"
 The file then keeps your version and you can go on editing it, but nothing is
 uploaded over the cloud version until you decide. A notification asks you, with
 the buttons **Keep mine**, **Keep cloud** and **Keep both** (buttons are new in
-0.16.0). Close it to decide later; you're asked again when the service restarts.
+0.16.0). Close it to decide later. You're asked again once a day, and when the
+service restarts. To change that, set `conflict_reminder` in `[daemon.sync]` to
+another time, such as `"8h"` or `"7d"`, or to `"0"` for no daily reminders (new in
+0.17.0).
 Several files give one notification: go through them **one at a time**, or **keep
 both for all**. Meanwhile:
 

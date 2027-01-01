@@ -238,8 +238,8 @@ $ stratosync conflicts cleanup [--dry-run]
 
 **Status: the first step works since 0.15.0**, if you turn it on with
 `on_conflict = "ask"`: conflicts wait, and `stratosync conflicts resolve`
-settles them. The notification has buttons since 0.16.0. Daily reminders and the
-lists in the tray and dashboard don't exist yet; see
+settles them. The notification has buttons since 0.16.0, and there are reminders since 0.17.0.
+The lists in the tray and dashboard don't exist yet; see
 [Order of work](#order-of-work).
 
 By default (`keep_both`) the remote version still takes the file's name, the
@@ -267,8 +267,9 @@ When a conflict is found, a notification offers the choice:
   give up a version, so they are only offered per file. Closing one of the
   notifications that follow "One at a time" also leaves the remaining files.
 - After a restart, waiting files are asked about again.
-- Reminders (not implemented yet): once a day while anything is waiting. Never
-  one per poll.
+- Reminders: once a day (`conflict_reminder`) while anything is waiting, with one
+  notification for each mount, about all its waiting files. Details
+  [below](#notifications).
 
 Text files that merge cleanly are still merged without asking when
 `text_conflict_strategy = "merge"`.
@@ -276,7 +277,7 @@ Text files that merge cleanly are still merged without asking when
 ```toml
 [daemon.sync]
 on_conflict = "ask"               # or "keep_both": today's behaviour
-conflict_reminder = "24h"         # not implemented yet; "0" turns reminders off
+conflict_reminder = "24h"         # ask again this often; "0" turns reminders off
 conflict_copy_max_size = "2 GiB"  # larger files get no safety copy; "0": none do
 ```
 
@@ -399,6 +400,13 @@ A notification can be answered hours later, when it is no longer true:
   as shown. "Keep cloud" also requires that the file wasn't edited since. Otherwise
   nothing is changed, the user is told why, and asked again.
 
+A reminder comes when any waiting file was last asked about, closed or answered
+`conflict_reminder` ago (`conflicts.asked_at`), and then covers all of them. So
+there is never more than one per period, and new conflicts don't put it off. It
+replaces a notification that is still open. The time is the clock's, so a laptop that
+was asleep reminds soon after it wakes up. Files whose answer is still being
+carried out are left out.
+
 When the service stops, its notification can stay on the screen. Its buttons then
 do nothing.
 
@@ -406,8 +414,8 @@ do nothing.
 
 1. ~~State table, rules above, IPC request, CLI `resolve`; opt-in through
    `on_conflict = "ask"`.~~ Done in 0.15.0.
-2. ~~Notification buttons and grouping.~~ Done in 0.16.0. Reminders
-   (`conflict_reminder`) are still to do.
+2. ~~Notification buttons and grouping.~~ Done in 0.16.0. ~~Reminders
+   (`conflict_reminder`).~~ Done in 0.17.0.
 3. Tray and dashboard lists with the same four choices.
 4. Make `ask` the default.
 

@@ -795,6 +795,27 @@ def notification_many_and_stale(lab):
 notification_many_and_stale.opts = ASK
 
 
+
+@scenario
+def notification_reminder(lab):
+    """Files left for later are asked about again after a day, all in one
+    notification, also when nobody reacted to the last one."""
+    desktop(lab); files = {n: (b"mine " + n.encode(), b"their version of " + n.encode()) for n in ("r1", "r2")}
+    def days_pass(where="1"):
+        c = sqlite3.connect(lab.dir / "data/stratosync" / f"{lab.mount}.db", timeout=10)
+        with c: c.execute(f"update conflicts set asked_at=asked_at-90000, detected_at=detected_at-90000 where {where}")
+        c.close()
+    make_conflicts(lab, files); press(lab, "2 files", ""); lab.wait(lambda: not notes(lab, "open"), 10, "not closed")
+    time.sleep(5); check(len(notes(lab, "open", "answered", "withdrawn")) == 1, "asked again at once")
+    days_pass("id=(select min(id) from conflicts)"); first, n = asked(lab, "2 files"); check("The oldest is waiting since" in n["body"], n["body"])
+    days_pass(); lab.wait(lambda: json.loads(first.read_text())["state"] == "withdrawn", 10, "old reminder still there")
+    press(lab, "2 files", "both")
+    lab.wait(lambda: sorted(copies(lab).values()) == sorted(m for m, _ in files.values()) and "conflict" not in [lab.rows().get(n) for n in files], 30, "not settled")
+    for n, (_, t) in files.items(): check(lab.remote_is(n, t) and (lab.mnt / n).read_bytes() == t, f"{n} is wrong")
+    time.sleep(5); check(len(notes(lab, "open", "answered", "withdrawn")) == 3, "reminded of nothing")
+notification_reminder.opts = ASK
+
+
 # ── Runner ───────────────────────────────────────────────────────────────────
 
 def run_one(name, daemon, root):

@@ -15,7 +15,7 @@
 >   next to it. `stratosync conflicts keep-local`, `merge` and the same choices in file manager menus use the wrong one, then delete the copy. Update to
 >   0.15.0 before you use them.
 > - **Deciding conflicts yourself is new in 0.15.0**, and the buttons in its notifications in 0.16.0. It's off unless you set `on_conflict = "ask"`. The
->   buttons were tried on one GNOME desktop, with small test conflicts on Google Drive. Several conflicts at once and other desktops have only automatic tests.
+>   buttons were tried on one GNOME desktop, with small test conflicts on Google Drive. Several conflicts at once, other desktops, and the daily reminders new in 0.17.0 have only automatic tests.
 > - **The first start can take a while.** Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes
 >   made on other devices don't show up until it's done, and a restart begins the listing again.
 > - **Google Drive allows several files with the same name in one folder.** Stratosync shows only one of them. The others stay safe in the cloud.

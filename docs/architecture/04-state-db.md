@@ -276,7 +276,7 @@ CREATE TABLE conflicts (
     copied       INTEGER,
 
     detected_at  INTEGER NOT NULL DEFAULT (unixepoch()),
-    asked_at     INTEGER,                     -- NULL: the user must be told
+    asked_at     INTEGER,                     -- last asked or answered; NULL: the user must be told
     recheck      INTEGER NOT NULL DEFAULT 0,  -- 1: the cloud reported a change
 
     CHECK ((inode IS NULL) = (parent_inode IS NOT NULL AND name IS NOT NULL))

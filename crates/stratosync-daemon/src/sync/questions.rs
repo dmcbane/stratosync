@@ -43,6 +43,8 @@ pub struct Questions {
     /// Since when there are files the user doesn't know about.
     gathering:  Option<Instant>,
     no_desktop: Option<Duration>,
+    /// Shown or answered just now.
+    seen:       Vec<i64>,
 }
 
 /// The same conflict, not just a later one that got the same id.
@@ -116,10 +118,18 @@ impl Questions {
             (self.show_at, self.gathering) = (None, None);
             self.shown_at = Some(Instant::now());
             self.announced = self.list.len();
+            self.seen.extend(self.list.iter().map(|c| c.id));
             self.on_screen = if self.one_by_one { 1 } else { self.list.len() };
             let q = question(&self.list[..self.on_screen], self.list.len(), d);
             self.open = Some((d.ask)(q));
         }
+    }
+
+    /// To call after `update` and `take`: reminders count from now.
+    pub async fn note_time(&mut self, d: &Decisions) {
+        let seen = std::mem::take(&mut self.seen);
+        if seen.is_empty() { return; }
+        if let Err(e) = d.db.conflicts_seen(&seen).await { warn!("conflicts: the next reminder may come early: {e:#}"); }
     }
 
     fn withdraw(&mut self) { self.open = None; self.on_screen = 0; }
@@ -128,7 +138,10 @@ impl Questions {
         let asked: Vec<_> = self.list.drain(..self.on_screen).collect();
         let also_announced = self.announced - self.on_screen;
         (self.on_screen, self.announced) = (0, 0);
-        if !matches!(answer, Answer::NotShown(_)) { self.no_desktop = None; }
+        if !matches!(answer, Answer::NotShown(_)) {
+            self.no_desktop = None;
+            self.seen.extend(asked.iter().map(|c| c.id));
+        }
         let keep = match &answer {
             Answer::Button(b) => match b.as_str() {
                 "mine"  => Keep::Mine,
@@ -144,7 +157,7 @@ impl Questions {
             Answer::Closed => {
                 // While going through them one by one: leave the rest as well,
                 // but not files that came in since.
-                self.list.drain(..also_announced);
+                self.seen.extend(self.list.drain(..also_announced).map(|c| c.id));
                 self.one_by_one = false;
                 if !self.list.is_empty() { self.gather(); }
                 return;
@@ -162,6 +175,7 @@ impl Questions {
             if self.one_by_one { self.show_at = Some(Instant::now()); } else { self.gather(); }
         }
         // Copying can take long; others must not wait for it.
+        d.busy.lock().unwrap_or_else(|e| e.into_inner()).extend(asked.iter().map(|c| c.id));
         let d = Arc::clone(d);
         tokio::spawn(async move { d.carry_out(asked, keep).await });
     }
@@ -179,6 +193,7 @@ impl Decisions {
                     if let Err(e) = self.db.conflict_ask_again(c.id).await { warn!(path = %c.path, "{e:#}"); }
                 }
             }
+            self.busy.lock().unwrap_or_else(|e| e.into_inner()).remove(&c.id);
         }
         let Some(first) = failed.first() else { return };
         let title = if asked.len() == 1 { "stratosync: conflict not settled".to_owned() }
@@ -209,6 +224,15 @@ impl Decisions {
     }
 }
 
+/// For files that have been waiting for a while, as in a reminder.
+fn since(asked: &[Conflict]) -> String {
+    let Some(first) = asked.iter().map(|c| c.detected_at).min() else { return String::new() };
+    let Some(t) = chrono::DateTime::from_timestamp(first, 0).filter(|t| chrono::Utc::now() - t > chrono::TimeDelta::hours(1))
+        else { return String::new() };
+    format!("\n{} since {}", if asked.len() > 1 { "The oldest is waiting" } else { "Waiting" },
+        t.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M"))
+}
+
 /// About the files in `asked`, of `total` that are to be asked about.
 pub fn question(asked: &[Conflict], total: usize, d: &Decisions) -> Question {
     let gone = |c: &Conflict| if c.remote_gone { "changed here and deleted in the cloud" } else { "changed here and in the cloud" };
@@ -222,7 +246,7 @@ pub fn question(asked: &[Conflict], total: usize, d: &Decisions) -> Question {
         let mut body = format!("Yours: {}", ByteSize(c.local_size));
         if let Some(t) = changed { body += &format!(", {}", time(t)); }
         if !c.remote_gone { body += &format!("\nCloud: {}, {}", ByteSize(c.remote_size), time(c.remote_mtime)); }
-        body += &format!("\nIn {}", folder(c));
+        body += &format!("\nIn {}{}", folder(c), since(asked));
         if c.local_size > d.sync_config.conflict_copy_max_size_bytes() {
             body += "\nYour version is only on this computer: it is too large for a safety copy.";
         }
@@ -236,14 +260,14 @@ pub fn question(asked: &[Conflict], total: usize, d: &Decisions) -> Question {
     if asked.len() > 3 { names.push(format!("and {} more", asked.len() - 3)); }
     Question {
         title: format!("{} files were changed here and in the cloud", asked.len()),
-        body: format!("{}\nOn {}\n{LATER}. In a terminal: stratosync conflicts", names.join(", "), clean(&d.name)),
+        body: format!("{}\nOn {}{}\n{LATER}. In a terminal: stratosync conflicts", names.join(", "), clean(&d.name), since(asked)),
         buttons: vec![("each", "One at a time"), ("both", "Keep both for all")],
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::decisions::{tests::{env, Env}, Progress};
+    use super::super::decisions::{tests::{env, env_with, Env}, Progress};
     use super::*;
     use stratosync_core::types::Inode;
 
@@ -462,5 +486,100 @@ mod tests {
         let news = d.round(&mut progress).await.unwrap();
         q.update(&d, &news);
         assert!(e.withdrawn(n - 1));
+    }
+
+    #[tokio::test]
+    async fn one_reminder_for_everything_that_waits() {
+        let mut e = env().await;
+        let (a, b) = (e.waiting("a").await, e.waiting("b").await);
+        e.start();
+        e.question(0).await;
+        e.press(Answer::Closed);
+        e.no_more_than(1).await;
+        e.asked_hours_ago(a, 23).await;
+        e.no_more_than(1).await;
+        e.asked_hours_ago(a, 25).await;
+        e.d.db.raw_conn().await.execute("UPDATE conflicts SET detected_at=1000000000", []).unwrap();
+        let q = e.question(1).await;
+        assert!(q.title.starts_with("2 files") && q.body.contains("aiting since 2001-09-0"), "{q:?}");
+        // Nobody reacts for a day: shown again, in place of the old one.
+        e.asked_hours_ago(b, 25).await;
+        e.question(2).await;
+        assert!(e.withdrawn(1) && !e.withdrawn(2));
+        e.press(Answer::Closed);
+        e.no_more_than(3).await;
+        // A wrong clock must not silence it for years.
+        e.asked_hours_ago(a, -1000).await;
+        e.question(3).await;
+        e.button("both");
+        e.eventually("settled", async |e| e.conflict(a).await.is_none() && e.conflict(b).await.is_none()).await;
+        e.no_more_than(4).await;
+    }
+
+    #[tokio::test]
+    async fn the_time_counts_from_the_answer() {
+        let mut e = env().await;
+        let (a, b) = (e.waiting("a").await, e.waiting("b").await);
+        let hours = async |e: &Env, i| e.conflict(i).await.unwrap().asked_at.map(|t| (chrono::Utc::now().timestamp() - t) / 3600);
+        let run = e.start();
+        e.question(0).await;
+        e.button("each");
+        e.question(1).await;
+        // Left open for 23 hours, then closed. That covers the other one too.
+        for i in [a, b] { e.asked_hours_ago(i, 23).await; }
+        e.press(Answer::Closed);
+        e.eventually("counted anew", async |e| hours(e, a).await == Some(0) && hours(e, b).await == Some(0)).await;
+        run.abort();
+        // Closed just when news came in: that must still be told.
+        let (d, mut progress, mut q) = (Arc::clone(&e.d), Progress::default(), Questions::default());
+        d.db.ask_again(d.mount_id).await.unwrap();
+        q.update(&d, &d.round(&mut progress).await.unwrap());
+        tokio::time::sleep(GATHER * 2).await;
+        for i in [a, b] { e.asked_hours_ago(i, 23).await; }
+        q.update(&d, &d.round(&mut progress).await.unwrap());
+        q.note_time(&d).await;
+        assert_eq!(hours(&e, a).await, Some(0), "it has only been shown now");
+        e.d.db.set_conflict_remote(e.conflict(a).await.unwrap().id, None).await.unwrap();
+        q.take(&d, Answer::Closed);
+        q.note_time(&d).await;
+        assert_eq!((hours(&e, a).await, hours(&e, b).await), (None, Some(0)));
+    }
+
+    #[tokio::test]
+    async fn no_reminder_while_an_answer_is_carried_out_or_if_turned_off() {
+        let mut e = env().await;
+        let (a, b) = (e.waiting("a").await, e.waiting("b").await);
+        let (d, mut p) = (Arc::clone(&e.d), Progress::default());
+        e.asked_hours_ago(a, 25).await;
+        let id = e.conflict(a).await.unwrap().id;
+        d.busy.lock().unwrap().insert(id);
+        assert!(d.round(&mut p).await.unwrap().new.is_empty());
+        // About the other one only.
+        e.asked_hours_ago(b, 25).await;
+        let new = d.round(&mut p).await.unwrap().new;
+        assert_eq!(new.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["b"]);
+        // News are always told.
+        d.db.conflict_ask_again(id).await.unwrap();
+        assert_eq!(d.round(&mut p).await.unwrap().new.len(), 1);
+        // The set is emptied again, also after a failure.
+        d.busy.lock().unwrap().clear();
+        let mut q = Questions::default();
+        for i in [a, b] { d.db.conflict_ask_again(e.conflict(i).await.unwrap().id).await.unwrap(); }
+        q.update(&d, &d.round(&mut p).await.unwrap());
+        tokio::time::sleep(GATHER * 2).await;
+        q.update(&d, &d.round(&mut p).await.unwrap());
+        d.open.opened(a, true);
+        q.take(&d, Answer::Button("both".into()));
+        assert_eq!(d.busy.lock().unwrap().len(), 2);
+        e.eventually("finished", async |e| e.d.busy.lock().unwrap().is_empty()).await;
+        assert!(e.conflict(a).await.is_some() && e.conflict(b).await.is_none());
+
+        let mut e = env_with(|c| c.conflict_reminder = "0".into()).await;
+        let f = e.waiting("f").await;
+        e.start();
+        e.question(0).await;
+        e.press(Answer::Closed);
+        e.asked_hours_ago(f, 1000).await;
+        e.no_more_than(1).await;
     }
 }

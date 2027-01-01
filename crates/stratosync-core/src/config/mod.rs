@@ -169,6 +169,8 @@ pub struct SyncConfig {
     /// With `on_conflict = "ask"`: larger files get no safety copy in the
     /// cloud while they wait. "0": no file does.
     pub conflict_copy_max_size:    String,
+    /// How often to ask again about files that wait for a decision. "0": never.
+    pub conflict_reminder:         String,
     pub base_retention_days:       u32,
     pub base_max_file_size:        String,
     pub text_extensions:           Vec<String>,
@@ -201,6 +203,7 @@ impl Default for SyncConfig {
             text_conflict_strategy:    ConflictStrategy::KeepBoth,
             on_conflict:               OnConflict::KeepBoth,
             conflict_copy_max_size:    "2 GiB".into(),
+            conflict_reminder:         "24h".into(),
             base_retention_days:       30,
             base_max_file_size:        "10 MB".into(),
             text_extensions:           crate::base_store::DEFAULT_TEXT_EXTENSIONS
@@ -213,14 +216,19 @@ impl Default for SyncConfig {
 }
 
 impl SyncConfig {
-    /// Report sizes that can't be read. Called when the config is loaded;
+    /// Report values that can't be read. Called when the config is loaded;
     /// the getters below can then rely on them.
-    pub fn check_sizes(&self) -> anyhow::Result<()> {
+    pub fn check(&self) -> anyhow::Result<()> {
         for (key, value) in [("base_max_file_size", &self.base_max_file_size), ("prefetch_threshold", &self.prefetch_threshold),
                              ("header_prefetch_size", &self.header_prefetch_size), ("auto_hydrate_max_size", &self.auto_hydrate_max_size),
                              ("conflict_copy_max_size", &self.conflict_copy_max_size)] {
             if value.is_empty() && key != "base_max_file_size" { continue; }
             parse_size(value).map_err(|e| e.context(format!("config: {key} = {value:?}")))?;
+        }
+        let bad = || format!("config: conflict_reminder = {:?}", self.conflict_reminder);
+        let pause = parse_duration(&self.conflict_reminder).map_err(|e| e.context(bad()))?;
+        if !pause.is_zero() && pause < Duration::from_secs(60) {
+            anyhow::bail!("{}: use at least \"1m\", or \"0\" for no reminders", bad());
         }
         Ok(())
     }
@@ -229,6 +237,10 @@ impl SyncConfig {
     pub fn base_max_file_size_bytes(&self) -> anyhow::Result<u64> { parse_size(&self.base_max_file_size) }
     pub fn conflict_copy_max_size_bytes(&self) -> u64 {
         parse_size(&self.conflict_copy_max_size).unwrap_or(0)
+    }
+    /// None: no reminders.
+    pub fn conflict_reminder(&self) -> Option<Duration> {
+        parse_duration(&self.conflict_reminder).ok().filter(|d| !d.is_zero())
     }
     /// Returns the prefetch size threshold in bytes, or 0 if disabled.
     pub fn prefetch_threshold_bytes(&self) -> u64 {
@@ -421,8 +433,11 @@ pub fn parse_duration(s: &str) -> anyhow::Result<Duration> {
     let s = s.trim();
     if let Some(n) = s.strip_suffix("ms") { return Ok(Duration::from_millis(n.trim().parse()?)); }
     if let Some(n) = s.strip_suffix('s')  { return Ok(Duration::from_secs(n.trim().parse()?)); }
-    if let Some(n) = s.strip_suffix('m')  { return Ok(Duration::from_secs(n.trim().parse::<u64>()? * 60)); }
-    if let Some(n) = s.strip_suffix('h')  { return Ok(Duration::from_secs(n.trim().parse::<u64>()? * 3600)); }
+    for (unit, secs) in [('m', 60), ('h', 3600), ('d', 86_400)] {
+        let Some(n) = s.strip_suffix(unit) else { continue };
+        let total = n.trim().parse::<u64>()?.checked_mul(secs);
+        return total.map(Duration::from_secs).ok_or_else(|| anyhow::anyhow!("{s:?} is too long"));
+    }
     Ok(Duration::from_secs(s.parse()?))
 }
 
@@ -552,6 +567,23 @@ mod tests {
         assert_eq!(parse_duration("30s").unwrap(),   Duration::from_secs(30));
         assert_eq!(parse_duration("2m").unwrap(),    Duration::from_secs(120));
         assert_eq!(parse_duration("500ms").unwrap(), Duration::from_millis(500));
+        assert_eq!(parse_duration("2d").unwrap(),    Duration::from_secs(172_800));
+        assert!(parse_duration("9999999999999999999h").is_err() && parse_duration("999999999999999999d").is_err());
+    }
+
+    #[test]
+    fn a_reminder_that_cannot_work_is_reported() {
+        let with = |v: &str| SyncConfig { conflict_reminder: v.into(), ..Default::default() };
+        assert_eq!(SyncConfig::default().conflict_reminder(), Some(Duration::from_secs(86_400)));
+        for (v, secs) in [("0", None), ("0h", None), ("1m", Some(60)), ("1d", Some(86_400))] {
+            with(v).check().unwrap();
+            assert_eq!(with(v).conflict_reminder().map(|d| d.as_secs()), secs, "{v}");
+        }
+        // "24" would be 24 seconds.
+        for v in ["", "daily", "24", "59s", "-1h"] {
+            let err = with(v).check().unwrap_err();
+            assert!(format!("{err:#}").contains("conflict_reminder"), "{v}: {err:#}");
+        }
     }
 
     #[test]
@@ -731,10 +763,10 @@ mod tests {
     #[test]
     fn unreadable_sizes_are_reported() {
         let mut c = SyncConfig::default();
-        c.check_sizes().unwrap();
+        c.check().unwrap();
         c.header_prefetch_size = String::new();
-        c.check_sizes().unwrap();
+        c.check().unwrap();
         c.prefetch_threshold = "1 MiBB".into();
-        assert!(c.check_sizes().unwrap_err().to_string().contains("prefetch_threshold"));
+        assert!(c.check().unwrap_err().to_string().contains("prefetch_threshold"));
     }
 }

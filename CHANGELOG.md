@@ -4,6 +4,16 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.17.0] - not released yet
+
+### Added
+
+- **Daily reminders about waiting conflicts.** If you close the notification or don't
+  react to it, you're asked again after a day, with one notification for all files that
+  wait. Set `conflict_reminder` in `[daemon.sync]` to another time, or to `"0"` for none.
+- Notifications about files that have waited for over an hour say since when.
+- Times in the config can be given in days, such as `"2d"`.
+
 ## [0.16.0] - 2027-01-01
 
 ### Added

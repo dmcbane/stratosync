@@ -31,7 +31,8 @@ pub struct Conflict {
     pub edits:        i64,
     pub copied:       Option<i64>,
     pub detected_at:  i64,
-    pub asked:        bool,
+    /// When the user was last asked, or decided to leave it. None: must be told.
+    pub asked_at:     Option<i64>,
     pub local_size:   u64,
     pub cache_path:   Option<PathBuf>,
 }
@@ -69,7 +70,7 @@ fn select(filter: &str) -> String {
         "SELECT c.id, c.inode, COALESCE(f.parent_inode, c.parent_inode), COALESCE(f.name, c.name),
                 COALESCE(f.remote_path, {DETACHED_PATH}), c.deleted,
                 c.remote_etag, c.remote_size, c.remote_mtime, c.remote_gone,
-                c.copy_path, c.edits, c.copied, c.detected_at, c.asked_at IS NOT NULL,
+                c.copy_path, c.edits, c.copied, c.detected_at, c.asked_at,
                 COALESCE(f.size, 0), f.cache_path
          FROM conflicts c
          LEFT JOIN file_index f ON f.inode = c.inode
@@ -85,7 +86,7 @@ fn row(r: &rusqlite::Row) -> rusqlite::Result<Conflict> {
         remote_etag: r.get(6)?, remote_size: r.get::<_, i64>(7)? as u64,
         remote_mtime: from_unix(r.get(8)?), remote_gone: r.get(9)?,
         copy_path: r.get(10)?, edits: r.get(11)?, copied: r.get(12)?, detected_at: r.get(13)?,
-        asked: r.get(14)?, local_size: r.get::<_, i64>(15)? as u64,
+        asked_at: r.get(14)?, local_size: r.get::<_, i64>(15)? as u64,
         cache_path: r.get::<_, Option<String>>(16)?.map(PathBuf::from),
     })
 }
@@ -258,6 +259,18 @@ impl StateDb {
 
     pub async fn conflict_asked(&self, id: i64) -> Result<()> {
         self.conn.lock().await.execute("UPDATE conflicts SET asked_at=unixepoch() WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    /// The user has seen the question, or answered it: count the time to the
+    /// next reminder from now. News they don't know about stay news.
+    pub async fn conflicts_seen(&self, ids: &[i64]) -> Result<()> {
+        let mut conn = self.conn.lock().await;
+        let tx = conn.transaction()?;
+        for id in ids {
+            tx.execute("UPDATE conflicts SET asked_at=unixepoch() WHERE id=?1 AND asked_at IS NOT NULL", params![id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -651,7 +664,7 @@ mod tests {
         // The cloud changed yet again: wait again, with the same copy.
         assert!(db.open_conflict(f, "a.txt", &cloud("third", 12), "copies/other").await.unwrap());
         let c = db.conflict_of(f).await.unwrap().unwrap();
-        assert_eq!((c.remote_etag.as_deref(), c.copy_path.as_str(), c.asked), (Some("third"), "copies/a", false));
+        assert_eq!((c.remote_etag.as_deref(), c.copy_path.as_str(), c.asked_at), (Some("third"), "copies/a", None));
         db.keep_mine(&c).await.unwrap();
         db.claim_upload(f).await.unwrap();
         assert!(db.set_uploaded(f, 3, Some("ours"), from_unix(5), 3).await.unwrap());

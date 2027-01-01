@@ -1,7 +1,7 @@
 //! Conflicts that wait for the user (`on_conflict = "ask"`): telling the
 //! user, watching the cloud version, and carrying out the choice.
 //! Design: docs/architecture/06-conflict-resolution.md, "resolve now or later".
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -40,6 +40,8 @@ pub struct Decisions {
     pub forget:      super::poller::Forget,
     /// Shows a notification with buttons.
     pub ask:         super::notification::Asker,
+    /// Conflicts whose answer is being carried out.
+    pub busy:        std::sync::Mutex<HashSet<i64>>,
 }
 
 /// What one round found out.
@@ -113,12 +115,16 @@ impl Decisions {
         let mut next = tokio::time::Instant::now();
         loop {
             tokio::select! {
-                answer = questions.answered() => questions.take(&self, answer),
+                answer = questions.answered() => {
+                    questions.take(&self, answer);
+                    questions.note_time(&self).await;
+                }
                 _ = tokio::time::sleep_until(next) => {
                     let pause = match self.round(&mut progress).await {
                         Ok(mut news) => {
                             for (title, body) in std::mem::take(&mut news.messages) { self.tell(title, body).await; }
                             questions.update(&self, &news);
+                            questions.note_time(&self).await;
                             TICK
                         }
                         Err(e) => { warn!("conflicts: {e:#}"); RETRY }
@@ -172,7 +178,9 @@ impl Decisions {
                 self.queue.enqueue(UploadTrigger::Close { inode }).await;
             }
         }
-        let new: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && !c.asked).cloned().collect();
+        let remind = self.to_remind(&waiting);
+        let new: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && (c.asked_at.is_none() || remind.contains(&c.id)))
+            .cloned().collect();
         for path in self.db.expired_copies(self.mount_id).await? {
             // Kept after all, as a conflict copy of its own.
             let deleted = if self.db.get_by_remote_path(self.mount_id, &path).await?.is_some() { Ok(()) }
@@ -188,6 +196,19 @@ impl Decisions {
         // Last, as the user is not asked if anything above fails.
         for c in &new { self.db.conflict_asked(c.id).await?; }
         Ok(News { messages, new, waiting })
+    }
+
+    /// Once the last question about any file is long enough ago, all of them:
+    /// one reminder for everything. By the clock on the wall, as others stop
+    /// while the computer sleeps.
+    fn to_remind(&self, waiting: &[Conflict]) -> HashSet<i64> {
+        let Some(pause) = self.sync_config.conflict_reminder() else { return HashSet::new() };
+        let now = chrono::Utc::now().timestamp();
+        let busy = self.busy.lock().unwrap_or_else(|e| e.into_inner());
+        let left: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && !busy.contains(&c.id)).collect();
+        // Far in the future: the clock was wrong then.
+        if !left.iter().any(|c| c.asked_at.is_some_and(|t| now.abs_diff(t) >= pause.as_secs())) { return HashSet::new() }
+        left.iter().map(|c| c.id).collect()
     }
 
     /// The cloud reported a change to the other version.
@@ -248,6 +269,8 @@ impl Decisions {
     }
 
     pub(super) async fn resolve_waiting(&self, inode: Inode, mut c: Conflict, keep: Keep) -> Result<String> {
+        // Copying can take long: no reminder meanwhile.
+        self.db.conflicts_seen(&[c.id]).await?;
         self.check_shown(&c).await?;
         if c.remote_gone && keep == Keep::Cloud {
             let _lock = self.open.lock(inode).await;
@@ -414,7 +437,7 @@ pub(super) mod tests {
     /// `on_conflict = "ask"`, and nothing but the test triggers uploads.
     pub async fn env() -> Env { env_with(|_| {}).await }
 
-    async fn env_with(change: impl FnOnce(&mut SyncConfig)) -> Env {
+    pub async fn env_with(change: impl FnOnce(&mut SyncConfig)) -> Env {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(StateDb::in_memory().unwrap());
         db.migrate().await.unwrap();
@@ -444,7 +467,7 @@ pub(super) mod tests {
             Box::pin(async { rx.await.unwrap_or(Answer::Closed) })
         });
         let d = Decisions { mount_id: mid, name: "drive".into(), ask, db, backend, base_store, sync_config: cfg, ops, open, queue,
-            cache_dir: dir.path().to_path_buf(), version_retention: 5, forget: Arc::new(|_| {}) };
+            cache_dir: dir.path().to_path_buf(), version_retention: 5, forget: Arc::new(|_| {}), busy: Default::default() };
         Env { d: Arc::new(d), mock, p: Progress::default(), dir, screen }
     }
 
@@ -513,6 +536,12 @@ pub(super) mod tests {
         }
         pub async fn age_detached(&self) {
             self.d.db.raw_conn().await.execute("UPDATE conflicts SET detached_at=detached_at-60", []).unwrap();
+        }
+        /// As if the user was last asked about this file `hours` ago.
+        pub async fn asked_hours_ago(&self, i: Inode, hours: i64) {
+            let sql = "UPDATE conflicts SET asked_at=unixepoch()-3600*?2 WHERE inode=?1 AND asked_at IS NOT NULL";
+            let n = self.d.db.raw_conn().await.execute(sql, [i as i64, hours]).unwrap();
+            assert_eq!(n, 1, "not asked yet");
         }
         pub async fn no_copies_left(&mut self) {
             self.until(async |e| !e.mock.paths().iter().any(|p| p.starts_with(".stratosync-conflicts/"))).await;

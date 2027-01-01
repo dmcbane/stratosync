@@ -1,9 +1,9 @@
 # Cargo/git spelling of the version. RPM forbids `-` in Version, so
 # pre-releases use `~` there, which also sorts them before the final release.
-%global upstream_version 0.16.0
+%global upstream_version 0.17.0
 
 Name:           stratosync
-Version:        0.16.0
+Version:        0.17.0
 Release:        1%{?dist}
 Summary:        Linux cloud sync daemon with on-demand FUSE3 filesystem
 
@@ -115,6 +115,9 @@ DESTDIR=%{buildroot} cmake --install contrib/file-managers/dolphin/overlay-plugi
 %{_libdir}/qt6/plugins/kf6/overlayicon/stratosyncoverlay.so
 
 %changelog
+* Fri Jan 01 2027 Dale McBane <noreply@example.com> - 0.17.0-1
+- Update to 0.17.0; see CHANGELOG.md for details.
+
 * Fri Jan 01 2027 Dale McBane <noreply@example.com> - 0.16.0-1
 - Update to 0.16.0; see CHANGELOG.md for details.
 

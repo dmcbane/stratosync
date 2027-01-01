@@ -30,6 +30,8 @@ text_extensions          = ["md", "txt", "rs", "py", "toml", "yaml", "json"]
 on_conflict              = "keep_both"    # or "ask": wait for your decision
 conflict_copy_max_size   = "2 GiB"        # with "ask": larger files get no safety copy
                                           # in the cloud while they wait; "0": none do
+conflict_reminder        = "24h"          # ask again about waiting files; at least "1m",
+                                          # "0": only after a restart
 
 [daemon.metrics]
 enabled     = false                # opt-in; serve GET /metrics when true

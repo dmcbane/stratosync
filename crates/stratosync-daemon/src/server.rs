@@ -185,6 +185,7 @@ mod tests {
             mount_id, db: Arc::clone(&db), backend, base_store, sync_config, ops, open: Arc::default(),
             queue: Arc::clone(&upload_queue), cache_dir: dir.path().into(), version_retention: 0,
             forget: Arc::new(|_| {}), name: "test".into(),
+            busy: Default::default(),
             ask: Arc::new(|_| Box::pin(std::future::ready(crate::sync::notification::Answer::Closed))),
         });
         let handle = MountHandle {

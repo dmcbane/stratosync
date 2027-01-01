@@ -8,6 +8,6 @@ pub fn load(path: &Path) -> Result<Config> {
         .with_context(|| format!("read config {}", path.display()))?;
     let cfg: Config = toml::from_str(&src)
         .with_context(|| format!("parse config {}", path.display()))?;
-    cfg.daemon.sync.check_sizes()?;
+    cfg.daemon.sync.check()?;
     Ok(cfg)
 }
