@@ -18,14 +18,15 @@ use stratosync_core::{
 };
 use tracing::{info, warn};
 
-use super::{poller::Stale, OpenTable, RemoteOps, UploadQueue, UploadTrigger};
+use super::{poller::Stale, questions::Questions, OpenTable, RemoteOps, UploadQueue, UploadTrigger};
 
-const TICK: Duration = Duration::from_secs(1);
+const TICK: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 1000 });
 /// Pause after the cloud could not be asked.
 const RETRY: Duration = Duration::from_secs(30);
 
 pub struct Decisions {
     pub mount_id:    u32,
+    pub name:        String,
     pub db:          Arc<StateDb>,
     pub backend:     Arc<dyn Backend>,
     pub base_store:  Arc<BaseStore>,
@@ -37,6 +38,18 @@ pub struct Decisions {
     pub version_retention: u32,
     /// Tells the kernel what is outdated. Never called from FUSE callbacks.
     pub forget:      super::poller::Forget,
+    /// Shows a notification with buttons.
+    pub ask:         super::notification::Asker,
+}
+
+/// What one round found out.
+#[derive(Default)]
+pub struct News {
+    /// Title and text of plain notifications.
+    pub messages: Vec<(String, String)>,
+    /// Conflicts to ask the user about, also if the cloud version has changed.
+    pub new:      Vec<Conflict>,
+    pub waiting:  Vec<Conflict>,
 }
 
 /// What the loop remembers between rounds.
@@ -94,21 +107,35 @@ pub async fn refresh_copy(
 
 impl Decisions {
     pub async fn run(self: Arc<Self>) {
-        let mut progress = Progress::default();
+        // Notifications don't survive a restart.
+        if let Err(e) = self.db.ask_again(self.mount_id).await { warn!("conflicts: {e:#}"); }
+        let (mut progress, mut questions) = (Progress::default(), Questions::default());
+        let mut next = tokio::time::Instant::now();
         loop {
-            match self.round(&mut progress).await {
-                Ok(messages) => for (title, body) in messages {
-                    let sent = tokio::task::spawn_blocking(move || super::notification::send(&title, &body)).await;
-                    if let Err(e) = sent { warn!("notification: {e}"); }
-                },
-                Err(e) => { warn!("conflicts: {e:#}"); tokio::time::sleep(RETRY).await; }
+            tokio::select! {
+                answer = questions.answered() => questions.take(&self, answer),
+                _ = tokio::time::sleep_until(next) => {
+                    let pause = match self.round(&mut progress).await {
+                        Ok(mut news) => {
+                            for (title, body) in std::mem::take(&mut news.messages) { self.tell(title, body).await; }
+                            questions.update(&self, &news);
+                            TICK
+                        }
+                        Err(e) => { warn!("conflicts: {e:#}"); RETRY }
+                    };
+                    next = tokio::time::Instant::now() + pause;
+                }
             }
-            tokio::time::sleep(TICK).await;
         }
     }
 
+    pub(super) async fn tell(&self, title: String, body: String) {
+        let sent = tokio::task::spawn_blocking(move || super::notification::send(&title, &body)).await;
+        if let Err(e) = sent { warn!("notification: {e}"); }
+    }
+
     /// One look at everything that waits. Returns what to tell the user.
-    pub async fn round(&self, progress: &mut Progress) -> Result<Vec<(String, String)>> {
+    pub async fn round(&self, progress: &mut Progress) -> Result<News> {
         let mut messages = Vec::new();
         for c in self.db.conflicts_to_recheck(self.mount_id).await? {
             if progress.resting(&c.path) || self.db.has_pending_op(self.mount_id, &c.path).await? { continue; }
@@ -132,7 +159,7 @@ impl Decisions {
         match back.as_slice() {
             [] => {}
             [one] => messages.push(("stratosync: cloud version kept".into(), format!(
-                "'{one}' is back with the cloud version. Delete it again to remove it everywhere."))),
+                "'{one}' is back with the cloud version. Delete it again to remove it everywhere.", one = super::notification::clean(one)))),
             many => messages.push(("stratosync: cloud versions kept".into(), format!(
                 "{} deleted files are back with their cloud versions. Delete them again to remove them everywhere.", many.len()))),
         }
@@ -145,16 +172,8 @@ impl Decisions {
                 self.queue.enqueue(UploadTrigger::Close { inode }).await;
             }
         }
-        let new: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && !c.asked).collect();
+        let new: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && !c.asked).cloned().collect();
         for c in &new { self.db.conflict_asked(c.id).await?; }
-        const HOW: &str = "Nothing is overwritten until you choose. In a terminal: stratosync conflicts";
-        match new.as_slice() {
-            [] => {}
-            [c] => messages.push(("stratosync: which version do you want?".into(), format!(
-                "'{}' was changed here and {} in the cloud. {HOW}", c.name, if c.remote_gone { "deleted" } else { "changed" }))),
-            many => messages.push((format!("stratosync: {} files need a decision", many.len()), format!(
-                "They were changed here and in the cloud. {HOW}"))),
-        }
 
         for path in self.db.expired_copies(self.mount_id).await? {
             // Kept after all, as a conflict copy of its own.
@@ -168,7 +187,7 @@ impl Decisions {
                 }
             }
         }
-        Ok(messages)
+        Ok(News { messages, new, waiting })
     }
 
     /// The cloud reported a change to the other version.
@@ -228,7 +247,7 @@ impl Decisions {
         }
     }
 
-    async fn resolve_waiting(&self, inode: Inode, mut c: Conflict, keep: Keep) -> Result<String> {
+    pub(super) async fn resolve_waiting(&self, inode: Inode, mut c: Conflict, keep: Keep) -> Result<String> {
         self.check_shown(&c).await?;
         if c.remote_gone && keep == Keep::Cloud {
             let _lock = self.open.lock(inode).await;
@@ -378,8 +397,9 @@ async fn remove(path: &Path) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use crate::sync::notification::{Answer, Question};
     use std::time::SystemTime;
     use stratosync_core::{
         backend::mock::MockBackend, config::OnConflict, state::NewFileEntry,
@@ -387,10 +407,12 @@ mod tests {
     };
     use crate::fuse::write_ops::{handle_create, handle_rename, handle_rmdir, handle_unlink};
 
-    struct Env { d: Arc<Decisions>, mock: MockBackend, p: Progress, dir: tempfile::TempDir }
+    /// Questions on the "screen", and where to put the answer. Closed when withdrawn.
+    type Screen = Arc<std::sync::Mutex<Vec<(Question, tokio::sync::oneshot::Sender<Answer>)>>>;
+    pub struct Env { pub d: Arc<Decisions>, pub mock: MockBackend, pub p: Progress, pub dir: tempfile::TempDir, pub screen: Screen }
 
     /// `on_conflict = "ask"`, and nothing but the test triggers uploads.
-    async fn env() -> Env { env_with(|_| {}).await }
+    pub async fn env() -> Env { env_with(|_| {}).await }
 
     async fn env_with(change: impl FnOnce(&mut SyncConfig)) -> Env {
         let dir = tempfile::tempdir().unwrap();
@@ -414,14 +436,21 @@ mod tests {
         let queue = Arc::new(UploadQueue::new(mid, Arc::clone(&db), Arc::clone(&backend), Arc::clone(&base_store),
             Arc::clone(&cfg), ms(20), ms(10), 2, None, 5, Arc::clone(&ops), Arc::clone(&open)));
         tokio::spawn(Arc::clone(&ops).run(Arc::clone(&queue)));
-        let d = Decisions { mount_id: mid, db, backend, base_store, sync_config: cfg, ops, open, queue,
+        let screen = Screen::default();
+        let shown = Arc::clone(&screen);
+        let ask: crate::sync::notification::Asker = Arc::new(move |q| {
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            shown.lock().unwrap().push((q, tx));
+            Box::pin(async { rx.await.unwrap_or(Answer::Closed) })
+        });
+        let d = Decisions { mount_id: mid, name: "drive".into(), ask, db, backend, base_store, sync_config: cfg, ops, open, queue,
             cache_dir: dir.path().to_path_buf(), version_retention: 5, forget: Arc::new(|_| {}) };
-        Env { d: Arc::new(d), mock, p: Progress::default(), dir }
+        Env { d: Arc::new(d), mock, p: Progress::default(), dir, screen }
     }
 
     impl Decisions {
         /// A file that is already uploaded, with the content "saved".
-        async fn dir_file(&self, name: &str) -> Inode {
+        pub async fn dir_file(&self, name: &str) -> Inode {
             let local = self.cache_dir.join(name);
             std::fs::write(&local, b"saved").unwrap();
             let m = self.backend.upload(&local, name, None).await.unwrap();
@@ -435,7 +464,7 @@ mod tests {
 
     impl Env {
         /// A file edited here ("mine") and in the cloud ("theirs!") that waits.
-        async fn waiting(&mut self, name: &str) -> Inode {
+        pub async fn waiting(&mut self, name: &str) -> Inode {
             self.mock.seed_file(name, b"theirs!");
             let local = self.dir.path().join(name);
             std::fs::write(&local, b"mine").unwrap();
@@ -448,7 +477,7 @@ mod tests {
             self.until(async |e| e.d.db.conflict_of(inode).await.unwrap().is_some_and(|c| c.copy_is_current())).await;
             inode
         }
-        async fn until(&mut self, ok: impl AsyncFn(&Env) -> bool) {
+        pub async fn until(&mut self, ok: impl AsyncFn(&Env) -> bool) {
             for _ in 0..300 {
                 if ok(self).await { return; }
                 self.d.clone().round(&mut self.p).await.unwrap();
@@ -456,36 +485,36 @@ mod tests {
             }
             panic!("never happened");
         }
-        async fn cloud(&self, path: &str) -> Option<Vec<u8>> {
+        pub async fn cloud(&self, path: &str) -> Option<Vec<u8>> {
             match self.mock.download_range(path, 0, 1000).await {
                 Ok(d) => Some(d), Err(SyncError::NotFound(_)) => None, Err(e) => panic!("{e}"),
             }
         }
-        async fn copy_path(&self, i: Inode) -> String { self.d.db.conflict_of(i).await.unwrap().unwrap().copy_path }
-        async fn status(&self, i: Inode) -> SyncStatus { self.d.db.get_by_inode(i).await.unwrap().unwrap().status }
-        async fn edit(&self, i: Inode, content: &[u8]) {
+        pub async fn copy_path(&self, i: Inode) -> String { self.d.db.conflict_of(i).await.unwrap().unwrap().copy_path }
+        pub async fn status(&self, i: Inode) -> SyncStatus { self.d.db.get_by_inode(i).await.unwrap().unwrap().status }
+        pub async fn edit(&self, i: Inode, content: &[u8]) {
             let e = self.d.db.get_by_inode(i).await.unwrap().unwrap();
             std::fs::write(e.cache_path.unwrap(), content).unwrap();
             self.d.db.set_dirty_size(i, content.len() as u64).await.unwrap();
         }
-        async fn create(&self, name: &str, content: &[u8]) -> Inode {
+        pub async fn create(&self, name: &str, content: &[u8]) -> Inode {
             let ignore = stratosync_core::GlobSetBuilder::new().build().unwrap();
             let (inode, _) = handle_create(FUSE_ROOT_INODE, name, self.d.mount_id, &self.d.db, self.dir.path(),
                 &OpenTable::default(), &Arc::default(), &Arc::default(), &ignore).await.unwrap();
             self.edit(inode, content).await;
             inode
         }
-        async fn unlink(&self, name: &str) {
+        pub async fn unlink(&self, name: &str) {
             handle_unlink(FUSE_ROOT_INODE, name, self.d.mount_id, &self.d.db, &self.d.ops, &self.d.open, self.dir.path()).await.unwrap()
         }
-        async fn rename(&self, from: &str, to: &str) -> Result<(), libc::c_int> {
+        pub async fn rename(&self, from: &str, to: &str) -> Result<(), libc::c_int> {
             handle_rename(FUSE_ROOT_INODE, from, FUSE_ROOT_INODE, to, self.d.mount_id, &self.d.db, &self.d.ops,
                 &self.d.open, self.dir.path()).await
         }
-        async fn age_detached(&self) {
+        pub async fn age_detached(&self) {
             self.d.db.raw_conn().await.execute("UPDATE conflicts SET detached_at=detached_at-60", []).unwrap();
         }
-        async fn no_copies_left(&mut self) {
+        pub async fn no_copies_left(&mut self) {
             self.until(async |e| !e.mock.paths().iter().any(|p| p.starts_with(".stratosync-conflicts/"))).await;
         }
     }
@@ -501,10 +530,10 @@ mod tests {
         let copy = e.copy_path(f).await;
         e.until(async |e| e.cloud(&copy).await.unwrap() == b"mine, edited").await;
         assert_eq!((e.copy_path(f).await, e.status(f).await), (copy, SyncStatus::Conflict));
-        assert!(e.d.round(&mut Progress::default()).await.unwrap().is_empty(), "told once");
+        assert!(e.d.round(&mut Progress::default()).await.unwrap().new.is_empty(), "told once");
         e.d.db.set_conflict_remote(e.d.db.conflict_of(f).await.unwrap().unwrap().id, None).await.unwrap();
-        let told = e.d.round(&mut Progress::default()).await.unwrap();
-        assert!(told.len() == 1 && told[0].1.contains("deleted in the cloud"), "{told:?}");
+        let new = e.d.round(&mut Progress::default()).await.unwrap().new;
+        assert!(new.len() == 1 && new[0].remote_gone, "{new:?}");
     }
 
     #[tokio::test]
@@ -665,10 +694,10 @@ mod tests {
         let f = e.waiting("a.txt").await;
         let copy = e.copy_path(f).await;
         e.unlink("a.txt").await;
-        assert!(e.d.round(&mut e.p).await.unwrap().is_empty(), "too early");
+        assert!(e.d.round(&mut e.p).await.unwrap().messages.is_empty(), "too early");
         assert!(e.d.db.get_by_remote_path(e.d.mount_id, "a.txt").await.unwrap().is_none());
         e.age_detached().await;
-        let told = e.d.round(&mut e.p).await.unwrap();
+        let told = e.d.round(&mut e.p).await.unwrap().messages;
         assert!(told.len() == 1 && told[0].1.contains("'a.txt' is back"), "{told:?}");
         let row = e.d.db.get_by_remote_path(e.d.mount_id, "a.txt").await.unwrap().unwrap();
         assert_eq!((row.status, row.size), (SyncStatus::Remote, 7));
@@ -689,7 +718,7 @@ mod tests {
         e.unlink("a.txt").await;
         e.mock.remove_file("a.txt");
         e.age_detached().await;
-        assert!(e.d.round(&mut e.p).await.unwrap().is_empty());
+        assert!(e.d.round(&mut e.p).await.unwrap().messages.is_empty());
         assert!(e.d.db.get_by_remote_path(e.d.mount_id, "a.txt").await.unwrap().is_none());
         assert!(e.d.db.conflicts(e.d.mount_id).await.unwrap().is_empty());
     }

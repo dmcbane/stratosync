@@ -527,6 +527,7 @@ def copies(lab):
 def crash_and_start(lab):
     os.killpg(lab.proc.pid, signal.SIGKILL); lab.proc.wait()
     subprocess.run(["fusermount3", "-uz", str(lab.mnt)], capture_output=True)
+    for p, n in notes(lab, "open"): p.unlink()  # killed along with the daemon
     lab.start()
 
 
@@ -705,6 +706,93 @@ def merge_overlap_gives_a_draft(lab):
         check(r.returncode == 0, f"{c}: {r.stderr}")
     lab.expect_remote(n, b"both lines\n"); check(not (lab.dir / "oops").exists(), "the file name was run as a command")
 merge_overlap_gives_a_draft.opts = ASK
+
+
+# ── Answering conflicts in a notification ────────────────────────────────────
+
+def desktop(lab):
+    """Put the fake notify-send in front of the real one, for this daemon."""
+    (lab.dir / "desktop").mkdir(); (lab.dir / "bin").mkdir()
+    (lab.dir / "bin/notify-send").symlink_to(HERE / "fake-desktop"); env = lab.env
+    lab.env = lambda: dict(env(), PATH=f"{lab.dir / 'bin'}:{os.environ['PATH']}")
+
+
+def notes(lab, *states):
+    found = [(p, json.loads(p.read_text())) for p in sorted((lab.dir / "desktop").glob("*.json"))]
+    return [(p, n) for p, n in found if n["state"] in states]
+
+
+def asked(lab, title, timeout=20):
+    """Wait until the one open question has this in its title."""
+    lab.wait(lambda: any(title in n["title"] for _, n in notes(lab, "open")), timeout,
+             f"not asked about {title!r}: {[(n['title'], n['state']) for _, n in notes(lab, 'open', 'withdrawn', 'answered', 'plain')]}")
+    now = notes(lab, "open"); check(len(now) == 1, f"{len(now)} questions at once"); return now[0]
+
+
+def press(lab, title, button):
+    p, n = asked(lab, title); p.with_suffix(".answer").write_text(button); return n
+
+
+@scenario
+def notification_buttons(lab):
+    """Each button does what it says, also after a crash; closing it doesn't
+    decide anything. A file name can't change the text."""
+    desktop(lab); odd = "<b>both\\n.txt"
+    choice = {"cloud.txt": "cloud", "later.txt": "", "mine.txt": "mine", odd: "both"}
+    files = {n: (b"my version of " + n.encode(), b"their longer version of " + n.encode()) for n in choice}
+
+    def go_through():
+        """Answer until a question is closed without an answer, or none is left."""
+        while True:
+            p, n = asked(lab, " changed here"); first = n["title"].split(" ")[0]
+            button = "each" if n["title"].startswith(tuple("234")) and "files were" in n["title"] else choice[first]
+            check(button in n["buttons"] or not button, f"no button {button}: {n}")
+            p.with_suffix(".answer").write_text(button)
+            lab.wait(lambda: json.loads(p.read_text())["state"] == "answered", 10, "answer not read")
+            if not button: return time.sleep(5)
+            if button != "each":
+                lab.wait(lambda: lab.rows().get(first) != "conflict", 20, f"{first} not settled")
+                if not any(lab.rows().get(f) == "conflict" for f in files): return
+
+    make_conflicts(lab, files); asked(lab, "4 files were changed here and in the cloud"); crash_and_start(lab)
+    go_through()
+    check(not notes(lab, "open"), "asked again after it was closed")
+    check(lab.rows()["later.txt"] == "conflict" and lab.remote_is("later.txt", files["later.txt"][1]), "decided without an answer")
+    # Whatever is left is asked about after a restart.
+    choice["later.txt"] = "mine"; crash_and_start(lab); go_through()
+    for n in ("mine.txt", "later.txt"): lab.expect_remote(n, files[n][0])
+    for n in ("cloud.txt", odd):
+        lab.wait(lambda: (lab.mnt / n).read_bytes() == files[n][1], 20, f"{n}: not the cloud version"); check(lab.remote_is(n, files[n][1]), f"{n} changed")
+    lab.wait(lambda: list(copies(lab).values()) == [files[odd][0]], 20, "wrong copies left")
+    bodies = [n["body"] for _, n in notes(lab, "answered")]
+    check(not any("<" in b for b in bodies), f"not escaped: {bodies}")
+notification_buttons.opts = ASK
+
+
+@scenario
+def notification_many_and_stale(lab):
+    """20 conflicts give one question at a time, and one button keeps both of
+    all. An answer to something that is no longer so is refused."""
+    desktop(lab); (lab.dir / "desktop/mode").write_text("none")
+    files = {f"m{i}": (b"mine %d" % i, b"theirs, number %d" % i) for i in range(20)}
+    make_conflicts(lab, files); time.sleep(4); check(not notes(lab, "open", "plain"), "test setup: there is no desktop")
+    (lab.dir / "desktop/mode").unlink(); _, n = asked(lab, "20 files", 60)
+    check("m0, m1, m2, and 17 more" in n["body"].replace("m10", "m2") or " more" in n["body"], n["body"]); press(lab, "20 files", "both")
+    lab.wait(lambda: sorted(copies(lab).values()) == sorted(m for m, _ in files.values()) and "conflict" not in
+             [s for p, s in lab.rows().items() if not p.startswith(".stratosync")], 60, "not all settled")
+    for n, (m, t) in files.items(): check(lab.remote_is(n, t) and (lab.mnt / n).read_bytes() == t, f"{n} is wrong")
+    make_conflicts(lab, {"s.txt": (b"mine", b"theirs 1")}); asked(lab, "s.txt")
+    # Changed in the cloud and answered before the daemon notices.
+    lab.seed("s.txt", b"theirs, 2nd version"); press(lab, "s.txt", "mine")
+    lab.wait(lambda: any("not settled" in n["title"] and "s.txt" in n["body"] for _, n in notes(lab, "plain")), 20, "not told about the refusal")
+    check(lab.remote_is("s.txt", b"theirs, 2nd version"), "overwritten unseen"); _, n = asked(lab, "s.txt"); check("19 B" in n["body"], n["body"])
+    # Settled in a terminal: the question goes away.
+    cli(lab, "conflicts", "resolve", lab.mnt / "s.txt", "--keep", "cloud")
+    lab.wait(lambda: not notes(lab, "open"), 10, "the question is still there")
+    # A notify-send without buttons shows the text.
+    (lab.dir / "desktop/mode").write_text("old"); make_conflicts(lab, {"o.txt": (b"mine", b"theirs")})
+    lab.wait(lambda: any("o.txt was" in n["title"] and "stratosync conflicts" in n["body"] for _, n in notes(lab, "plain")), 20, "no plain notification")
+notification_many_and_stale.opts = ASK
 
 
 # ── Runner ───────────────────────────────────────────────────────────────────

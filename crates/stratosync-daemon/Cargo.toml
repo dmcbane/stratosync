@@ -25,6 +25,7 @@ serde.workspace       = true
 serde_json.workspace  = true
 dashmap.workspace     = true
 chrono.workspace      = true
+bytesize.workspace    = true
 dirs.workspace        = true
 libc.workspace        = true
 rusqlite.workspace    = true

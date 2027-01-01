@@ -3,6 +3,7 @@ pub mod decisions;
 pub mod notification;
 pub mod open_table;
 pub mod poller;
+pub mod questions;
 pub mod base;
 pub mod remote_ops;
 pub mod upload_queue;

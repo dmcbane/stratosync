@@ -261,6 +261,18 @@ impl StateDb {
         Ok(())
     }
 
+    /// The last question came to nothing.
+    pub async fn conflict_ask_again(&self, id: i64) -> Result<()> {
+        self.conn.lock().await.execute("UPDATE conflicts SET asked_at=NULL WHERE id=?1", params![id])?;
+        Ok(())
+    }
+
+    /// Ask about everything that waits once more.
+    pub async fn ask_again(&self, mount_id: u32) -> Result<()> {
+        self.conn.lock().await.execute("UPDATE conflicts SET asked_at=NULL WHERE mount_id=?1", params![mount_id])?;
+        Ok(())
+    }
+
     /// Has the user been asked about this file, now or before their choice?
     pub async fn has_conflict(&self, inode: Inode) -> Result<bool> {
         let conn = self.conn.lock().await;

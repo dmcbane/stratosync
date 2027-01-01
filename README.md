@@ -14,7 +14,8 @@
 > - **Up to 0.14.0, resolving a conflict can delete your version.** After a conflict, the file has the cloud version and yours is in the `.conflict.` copy
 >   next to it. `stratosync conflicts keep-local`, `merge` and the same choices in file manager menus use the wrong one, then delete the copy. Update to
 >   0.15.0 before you use them.
-> - **Deciding conflicts yourself is new in 0.15.0.** It's off unless you set `on_conflict = "ask"`, and has only had automatic tests so far.
+> - **Deciding conflicts yourself is new in 0.15.0**, and the buttons in its notifications in 0.16.0. It's off unless you set `on_conflict = "ask"`, and has
+>   hardly been used outside automatic tests.
 > - **The first start can take a while.** Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes
 >   made on other devices don't show up until it's done, and a restart begins the listing again.
 > - **Google Drive allows several files with the same name in one folder.** Stratosync shows only one of them. The others stay safe in the cloud.

@@ -1,0 +1,346 @@
+//! Asking about waiting conflicts with buttons in a notification.
+//!
+//! One notification at a time for each mount: desktops drop some if there are
+//! many. Files that come in while one is open are added to it.
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{bail, Result};
+use bytesize::ByteSize;
+use stratosync_core::{ipc::Keep, state::Conflict};
+use tokio::time::Instant;
+use tracing::{info, warn};
+
+use super::decisions::{Decisions, News};
+use super::notification::{clean, Answer, Question};
+
+/// Conflicts often come in groups; wait for the rest.
+const GATHER: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3000 });
+/// Pause if there is no desktop yet. Doubles up to an hour.
+const NO_DESKTOP: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
+
+const LATER: &str = "Nothing is overwritten until you choose. Close this to decide later";
+
+/// What is being asked.
+#[derive(Default)]
+pub struct Questions {
+    /// Not answered yet, as the user is or will be told about them.
+    list:       Vec<Conflict>,
+    /// How many of these, from the first on, the open notification is about.
+    on_screen:  usize,
+    open:       Option<Pin<Box<dyn Future<Output = Answer> + Send>>>,
+    one_by_one: bool,
+    /// Show a new notification then.
+    show_at:    Option<Instant>,
+    no_desktop: Option<Duration>,
+}
+
+/// The same conflict, not just a later one that got the same id.
+fn same(a: &Conflict, b: &Conflict) -> bool { a.id == b.id && a.copy_path == b.copy_path }
+
+fn same_cloud_version(a: &Conflict, b: &Conflict) -> bool {
+    (&a.remote_etag, a.remote_size, a.remote_mtime, a.remote_gone) == (&b.remote_etag, b.remote_size, b.remote_mtime, b.remote_gone)
+}
+
+impl Questions {
+    /// Never ends while nothing is open.
+    pub async fn answered(&mut self) -> Answer {
+        let Some(open) = &mut self.open else { return std::future::pending().await };
+        let answer = open.await;
+        self.open = None;
+        answer
+    }
+
+    fn show_by(&mut self, at: Instant) { self.show_at = Some(self.show_at.map_or(at, |t| t.min(at))); }
+
+    pub fn update(&mut self, d: &Decisions, news: &News) {
+        for c in &news.new {
+            match self.list.iter().position(|old| same(old, c)) {
+                Some(i) => {
+                    // What the user sees is out of date: don't let them answer that.
+                    if i < self.on_screen { self.withdraw(); }
+                    self.list[i] = c.clone();
+                }
+                None => self.list.push(c.clone()),
+            }
+            self.show_by(Instant::now() + GATHER);
+        }
+        // Settled in another way, or the file is gone.
+        let waits = |c: &Conflict| news.waiting.iter().any(|w| w.inode.is_some() && same(w, c));
+        let still = self.list[..self.on_screen].iter().filter(|c| waits(c)).count();
+        self.list.retain(waits);
+        if self.on_screen > 0 && still == 0 {
+            self.withdraw();
+            if !self.list.is_empty() { self.show_by(Instant::now()); }
+        } else { self.on_screen = still; }
+        if self.list.is_empty() { self.show_at = None; self.one_by_one = false; }
+
+        if self.show_at.is_some_and(|t| t <= Instant::now()) {
+            self.withdraw();
+            self.show_at = None;
+            self.on_screen = if self.one_by_one { 1 } else { self.list.len() };
+            let q = question(&self.list[..self.on_screen], self.list.len(), d);
+            self.open = Some((d.ask)(q));
+        }
+    }
+
+    fn withdraw(&mut self) { self.open = None; self.on_screen = 0; }
+
+    pub fn take(&mut self, d: &Arc<Decisions>, answer: Answer) {
+        let asked: Vec<_> = self.list.drain(..self.on_screen).collect();
+        self.on_screen = 0;
+        if !matches!(answer, Answer::NotShown(_)) { self.no_desktop = None; }
+        let keep = match &answer {
+            Answer::Button(b) => match b.as_str() {
+                "mine"  => Keep::Mine,
+                "cloud" => Keep::Cloud,
+                "both"  => Keep::Both,
+                _ => {
+                    self.list.splice(0..0, asked);
+                    self.one_by_one = true;
+                    return self.show_by(Instant::now());
+                }
+            },
+            Answer::Closed => {
+                // While going through them one by one: leave the rest as well.
+                if self.one_by_one { self.list.clear(); self.show_at = None; self.one_by_one = false; }
+                return;
+            }
+            Answer::NotShown(why) => {
+                let pause = self.no_desktop.map_or(NO_DESKTOP, |p| (p * 2).min(Duration::from_secs(3600)));
+                if self.no_desktop.is_none() { info!("can't ask about conflicts on the desktop, will try again: {why}"); }
+                self.no_desktop = Some(pause);
+                self.list.splice(0..0, asked);
+                self.show_at = Some(Instant::now() + pause);
+                return;
+            }
+        };
+        if self.one_by_one && !self.list.is_empty() { self.show_by(Instant::now()); }
+        // Copying can take long; others must not wait for it.
+        let d = Arc::clone(d);
+        tokio::spawn(async move { d.carry_out(asked, keep).await });
+    }
+}
+
+impl Decisions {
+    async fn carry_out(&self, asked: Vec<Conflict>, keep: Keep) {
+        let mut failed = Vec::new();
+        for c in &asked {
+            match self.answer(c, keep).await {
+                Ok(done) => info!(path = %c.path, ?keep, "conflict answered: {done}"),
+                Err(e) => {
+                    warn!(path = %c.path, ?keep, "conflict not settled: {e:#}");
+                    failed.push(format!("{e:#}"));
+                    if let Err(e) = self.db.conflict_ask_again(c.id).await { warn!(path = %c.path, "{e:#}"); }
+                }
+            }
+        }
+        let Some(first) = failed.first() else { return };
+        let title = if asked.len() == 1 { "stratosync: conflict not settled".to_owned() }
+                    else { format!("stratosync: {} of {} conflicts not settled", failed.len(), asked.len()) };
+        self.tell(title, first.clone()).await;
+    }
+
+    /// Carry out a choice made for what the user was shown, maybe long ago.
+    pub(super) async fn answer(&self, asked: &Conflict, keep: Keep) -> Result<String> {
+        let name = clean(&asked.name);
+        let find = async || anyhow::Ok(self.db.conflicts(self.mount_id).await?.into_iter().find(|c| same(c, asked)));
+        // Never go on to the copy that may be left: that is another question.
+        let Some(c) = find().await? else { return Ok("already settled".into()) };
+        if !self.ops.settled(&c.path, Duration::from_secs(10)).await? {
+            bail!("An earlier change to '{name}' is still on its way to the cloud. Nothing was changed.");
+        }
+        let Some(c) = find().await? else { return Ok("already settled".into()) };
+        let Some(inode) = c.inode else {
+            bail!("'{name}' was just deleted or renamed. Nothing was changed.");
+        };
+        if !same_cloud_version(&c, asked) {
+            bail!("'{name}' has changed in the cloud since you were asked. Nothing was changed.");
+        }
+        if keep == Keep::Cloud && c.edits != asked.edits {
+            bail!("You have edited '{name}' since you were asked. Nothing was changed.");
+        }
+        self.resolve_waiting(inode, c, keep).await
+    }
+}
+
+/// About the files in `asked`, of `total` that are to be asked about.
+pub fn question(asked: &[Conflict], total: usize, d: &Decisions) -> Question {
+    let gone = |c: &Conflict| if c.remote_gone { "changed here and deleted in the cloud" } else { "changed here and in the cloud" };
+    let folder = |c: &Conflict| match c.path.trim_start_matches('/').rsplit_once('/') {
+        Some((dir, _)) => format!("{} on {}", clean(dir), clean(&d.name)),
+        None           => clean(&d.name),
+    };
+    if let [c] = asked {
+        let time = |t| chrono::DateTime::<chrono::Local>::from(t).format("%Y-%m-%d %H:%M");
+        let changed = c.cache_path.as_ref().and_then(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
+        let mut body = format!("Yours: {}", ByteSize(c.local_size));
+        if let Some(t) = changed { body += &format!(", {}", time(t)); }
+        if !c.remote_gone { body += &format!("\nCloud: {}, {}", ByteSize(c.remote_size), time(c.remote_mtime)); }
+        body += &format!("\nIn {}", folder(c));
+        if c.local_size > d.sync_config.conflict_copy_max_size_bytes() {
+            body += "\nYour version is only on this computer: it is too large for a safety copy.";
+        }
+        body += &format!("\n{LATER}{}. In a terminal: stratosync conflicts",
+            if total > 1 { format!(", also the other {}", total - 1) } else { String::new() });
+        let buttons = if c.remote_gone { vec![("mine", "Keep mine"), ("cloud", "Delete here too")] }
+                      else { vec![("mine", "Keep mine"), ("cloud", "Keep cloud"), ("both", "Keep both")] };
+        return Question { title: format!("{} was {}", clean(&c.name), gone(c)), body, buttons };
+    }
+    let mut names: Vec<_> = asked.iter().take(3).map(|c| clean(&c.name)).collect();
+    if asked.len() > 3 { names.push(format!("and {} more", asked.len() - 3)); }
+    Question {
+        title: format!("{} files were changed here and in the cloud", asked.len()),
+        body: format!("{}\nOn {}\n{LATER}. In a terminal: stratosync conflicts", names.join(", "), clean(&d.name)),
+        buttons: vec![("each", "One at a time"), ("both", "Keep both for all")],
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::decisions::tests::{env, Env};
+    use super::*;
+    use stratosync_core::types::Inode;
+
+    impl Env {
+        async fn conflict(&self, i: Inode) -> Option<Conflict> { self.d.db.conflict_of(i).await.unwrap() }
+        fn start(&self) -> tokio::task::JoinHandle<()> { tokio::spawn(Arc::clone(&self.d).run()) }
+        /// The `n`th question since the start, once it is there.
+        async fn question(&self, n: usize) -> Question {
+            for _ in 0..300 {
+                if let Some((q, _)) = self.screen.lock().unwrap().get(n) { return q.clone(); }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("no question {n}; so far: {:?}", self.screen.lock().unwrap());
+        }
+        /// Answers the last question.
+        fn press(&self, answer: Answer) {
+            let tx = std::mem::replace(&mut self.screen.lock().unwrap().last_mut().unwrap().1, tokio::sync::oneshot::channel().0);
+            tx.send(answer).expect("the question was withdrawn");
+        }
+        fn button(&self, b: &str) { self.press(Answer::Button(b.into())) }
+        fn withdrawn(&self, n: usize) -> bool { self.screen.lock().unwrap()[n].1.is_closed() }
+        async fn eventually(&self, what: &str, ok: impl AsyncFn(&Env) -> bool) {
+            for _ in 0..300 {
+                if ok(self).await { return; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            panic!("never happened: {what}");
+        }
+        async fn no_more_than(&self, n: usize) {
+            tokio::time::sleep(GATHER * 3).await;
+            assert_eq!(self.screen.lock().unwrap().len(), n);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_late_click_changes_nothing_that_was_not_shown() {
+        // Both were kept: "cloud" must not remove the only copy of "mine".
+        let mut e = env().await;
+        let f = e.waiting("a.txt").await;
+        let asked = e.conflict(f).await.unwrap();
+        e.d.resolve("a.txt", Keep::Both, None).await.unwrap();
+        for keep in [Keep::Cloud, Keep::Mine] { assert_eq!(e.d.answer(&asked, keep).await.unwrap(), "already settled"); }
+        assert_eq!((e.cloud(&asked.copy_path).await.unwrap(), e.cloud("a.txt").await.unwrap()), (b"mine".to_vec(), b"theirs!".to_vec()));
+
+        // Deleted in the cloud since: "cloud" must not delete the file here.
+        let f = e.waiting("b.txt").await;
+        let asked = e.conflict(f).await.unwrap();
+        e.d.db.set_conflict_remote(asked.id, None).await.unwrap();
+        let err = e.d.answer(&asked, Keep::Cloud).await.unwrap_err().to_string();
+        assert!(err.contains("changed in the cloud since"), "{err}");
+        assert_eq!(std::fs::read(e.dir.path().join("b.txt")).unwrap(), b"mine");
+
+        // Edited since: "cloud" would drop an edit that was not shown.
+        let f = e.waiting("c.txt").await;
+        let asked = e.conflict(f).await.unwrap();
+        e.edit(f, b"mine, edited").await;
+        let err = e.d.answer(&asked, Keep::Cloud).await.unwrap_err().to_string();
+        assert!(err.contains("You have edited"), "{err}");
+        // A later conflict can have the id of an earlier one.
+        let earlier = Conflict { copy_path: "copies/earlier".into(), ..asked.clone() };
+        assert_eq!(e.d.answer(&earlier, Keep::Mine).await.unwrap(), "already settled");
+        assert!(e.conflict(f).await.is_some());
+        e.d.answer(&asked, Keep::Mine).await.unwrap();
+        e.until(async |e| e.cloud("c.txt").await.unwrap() == b"mine, edited").await;
+    }
+
+    #[tokio::test]
+    async fn several_files_give_one_question_then_one_at_a_time() {
+        let mut e = env().await;
+        let mut files = Vec::new();
+        for n in ["a", "b", "c", "d"] { files.push(e.waiting(n).await); }
+        e.start();
+        let q = e.question(0).await;
+        assert!(q.title.starts_with("4 files") && q.body.contains("a, b, c, and 1 more") && q.buttons.len() == 2, "{q:?}");
+        e.button("each");
+        let q = e.question(1).await;
+        assert!(q.title.starts_with("a was changed here and in the cloud") && q.body.contains("also the other 3"), "{q:?}");
+        assert!(q.body.contains("Yours: 4 B") && q.body.contains("Cloud: 7 B") && q.body.contains("In drive"), "{q:?}");
+        e.button("mine");
+        assert!(e.question(2).await.title.starts_with("b "));
+        e.eventually("a uploaded", async |e| e.cloud("a").await.unwrap() == b"mine").await;
+        // Settled in a terminal while the question is open.
+        e.d.resolve("b", Keep::Cloud, None).await.unwrap();
+        assert!(e.question(3).await.title.starts_with("c "));
+        assert!(e.withdrawn(2));
+        // Later: that one, and the rest.
+        e.press(Answer::Closed);
+        e.no_more_than(4).await;
+        for f in &files[2..] { assert!(e.conflict(*f).await.is_some()); }
+        for n in ["c", "d"] { assert_eq!(e.cloud(n).await.unwrap(), b"theirs!"); }
+    }
+
+    #[tokio::test]
+    async fn keep_both_for_all_takes_the_files_it_was_about() {
+        let mut e = env().await;
+        for n in ["a", "b"] { e.waiting(n).await; }
+        e.start();
+        e.question(0).await;
+        e.button("both");
+        e.eventually("settled", async |e| e.d.db.conflicts(e.d.mount_id).await.unwrap().is_empty()).await;
+        for n in ["a", "b"] { assert_eq!(e.cloud(n).await.unwrap(), b"theirs!"); }
+        assert_eq!(e.mock.paths().iter().filter(|p| p.starts_with(".stratosync-conflicts/")).count(), 2);
+        e.no_more_than(1).await;
+    }
+
+    #[tokio::test]
+    async fn an_outdated_or_refused_question_is_asked_anew() {
+        let mut e = env().await;
+        let f = e.waiting("a.txt").await;
+        let run = e.start();
+        // No desktop yet.
+        assert_eq!(e.question(0).await.buttons.len(), 3);
+        e.press(Answer::NotShown("no desktop".into()));
+        e.question(1).await;
+        // Another file joins.
+        let g = e.waiting("b.txt").await;
+        // `waiting` may have noticed it before the loop did.
+        e.d.db.conflict_ask_again(e.conflict(g).await.unwrap().id).await.unwrap();
+        assert!(e.question(2).await.title.starts_with("2 files"));
+        assert!(e.withdrawn(1));
+        e.d.resolve("b.txt", Keep::Cloud, None).await.unwrap();
+        assert!(e.conflict(g).await.is_none());
+        // The cloud version changes: the old question goes.
+        let id = e.conflict(f).await.unwrap().id;
+        e.d.db.set_conflict_remote(id, None).await.unwrap();
+        let q = e.question(3).await;
+        assert!(e.withdrawn(2));
+        assert!(q.title.contains("deleted in the cloud") && q.buttons[1] == ("cloud", "Delete here too") && q.buttons.len() == 2, "{q:?}");
+        // In fact it is still there, so this is refused.
+        e.button("cloud");
+        let q = e.question(4).await;
+        assert!(q.title.contains("changed here and in the cloud"), "{q:?}");
+        assert_eq!(std::fs::read(e.dir.path().join("a.txt")).unwrap(), b"mine");
+        e.press(Answer::Closed);
+        e.no_more_than(5).await;
+        // After a restart.
+        run.abort();
+        e.start();
+        e.question(5).await;
+        e.button("cloud");
+        e.eventually("settled", async |e| e.conflict(f).await.is_none()).await;
+    }
+}

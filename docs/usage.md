@@ -149,7 +149,11 @@ on_conflict = "ask"
 ```
 
 The file then keeps your version and you can go on editing it, but nothing is
-uploaded over the cloud version until you decide. Meanwhile:
+uploaded over the cloud version until you decide. A notification asks you, with
+the buttons **Keep mine**, **Keep cloud** and **Keep both** (buttons are new in
+0.16.0). Close it to decide later; you're asked again when the service restarts.
+Several files give one notification: go through them **one at a time**, or **keep
+both for all**. Meanwhile:
 
 - A safety copy of your version is kept in the cloud. Files over
   `conflict_copy_max_size` (2 GiB) don't get one; `stratosync conflicts` says so.

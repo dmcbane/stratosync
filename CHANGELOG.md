@@ -4,6 +4,23 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.16.0] - not released yet
+
+### Added
+
+- **Answer conflicts in the notification.** With `on_conflict = "ask"`, it has the
+  buttons Keep mine, Keep cloud and Keep both. Close it to decide later. Needs
+  `notify-send` from libnotify 0.7.10 or later and a desktop with notification
+  buttons; others show the text as before.
+- Several conflicts give one notification, with the buttons One at a time and Keep
+  both for all.
+- Files that still wait are asked about again when the service restarts, or when
+  the desktop wasn't ready yet.
+
+### Fixed
+
+- File names with `<`, `&` or `\` were shown wrongly in notifications.
+
 ## [0.15.0] - 2027-01-01
 
 ### Added

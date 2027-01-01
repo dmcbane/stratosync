@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
         let forget: sync::poller::Forget = Arc::new(move |stale| kernel_c.forget(stale));
         let poller = poller.on_stale(Arc::clone(&forget));
         let decisions = Arc::new(sync::Decisions {
-            mount_id, db: Arc::clone(&db), backend: Arc::clone(&backend),
+            mount_id, name: mount_cfg.name.clone(), ask: sync::notification::desktop(), db: Arc::clone(&db), backend: Arc::clone(&backend),
             base_store: Arc::clone(&base_store), sync_config: Arc::clone(&sync_config),
             ops: Arc::clone(&remote_ops), open: Arc::clone(&open_table), queue: Arc::clone(&upload_queue),
             cache_dir: cache_dir.clone(), version_retention: mount_cfg.version_retention, forget,

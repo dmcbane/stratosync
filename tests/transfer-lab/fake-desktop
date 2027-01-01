@@ -1,0 +1,22 @@
+#!/usr/bin/env python3
+"""Stands in for notify-send: records each notification in $LAB/desktop, and
+waits for an answer if it has buttons. $LAB/desktop/mode: "none" (no desktop),
+"old" (knows no buttons)."""
+import json, os, signal, sys, time
+from pathlib import Path
+d = Path(os.environ["LAB"]) / "desktop"; args = sys.argv[1:]
+mode = (d / "mode").read_text() if (d / "mode").exists() else ""
+buttons = dict(a[9:].split("=", 1) for a in args if a.startswith("--action="))
+if mode == "none": sys.exit("GDBus.Error:org.freedesktop.DBus.Error.ServiceUnknown: no such name")
+if mode == "old" and buttons: sys.exit("Unknown option --action")
+title, body = args[args.index("--") + 1:]
+me = d / f"{time.time_ns()}"
+state = lambda s: (me.with_suffix(".tmp").write_text(json.dumps(dict(title=title, body=body, buttons=buttons, state=s))),
+                   me.with_suffix(".tmp").rename(me.with_suffix(".json")))
+if not buttons: state("plain"); sys.exit(0)
+def withdrawn(*_): state("withdrawn"); os._exit(0)
+signal.signal(signal.SIGINT, withdrawn); daemon = os.getppid(); state("open")
+while not me.with_suffix(".answer").exists():
+    if os.getppid() != daemon: withdrawn()  # the daemon was killed
+    time.sleep(0.05)
+answer = me.with_suffix(".answer").read_text(); state("answered"); print(answer)

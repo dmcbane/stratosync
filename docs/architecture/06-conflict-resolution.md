@@ -238,9 +238,9 @@ $ stratosync conflicts cleanup [--dry-run]
 
 **Status: the first step works since 0.15.0**, if you turn it on with
 `on_conflict = "ask"`: conflicts wait, and `stratosync conflicts resolve`
-settles them. A plain notification says so. Buttons in the notification,
-grouping, reminders, and the lists in the tray and dashboard don't exist yet;
-see [Order of work](#order-of-work).
+settles them. The notification has buttons since 0.16.0. Daily reminders and the
+lists in the tray and dashboard don't exist yet; see
+[Order of work](#order-of-work).
 
 By default (`keep_both`) the remote version still takes the file's name, the
 local version becomes a conflict copy, and the user is told afterwards.
@@ -250,20 +250,25 @@ local version becomes a conflict copy, and the user is told afterwards.
 When a conflict is found, a notification offers the choice:
 
 > **report.pdf was changed here and in the cloud**
-> Here: today 14:23, 1.2 MB. Cloud: today 14:20, 1.1 MB.
-> [Keep mine] [Keep cloud] [Keep both] [Decide later]
+> Yours: 1.2 MB, 2027-01-01 14:23. Cloud: 1.1 MB, 2027-01-01 14:20.
+> [Keep mine] [Keep cloud] [Keep both]
 
-- **Decide later**, closing the notification, not answering, and having no
-  desktop session all mean the same: the conflict waits. Nothing is decided
-  by a timeout.
+- Closing the notification, not answering, and having no desktop session all
+  mean "decide later": the conflict waits. Nothing is decided by a timeout.
+  There is no button for it, because GNOME shows three at most.
+- If the file was deleted in the cloud, the buttons are [Keep mine] and
+  [Delete here too].
 - While it waits, the file in the mount stays **the user's own version** and
   can be read and edited. Its name doesn't change.
 - Waiting conflicts are listed in the tray, the dashboard and
   `stratosync conflicts`, and can be resolved from there at any time.
-- Several conflicts within a few seconds give one notification ("12 files
-  were changed in both places") with [Review] and [Decide later]. Choices can
-  be applied to all listed files.
-- Reminders: once a day while anything is waiting. Never one per poll.
+- Several conflicts give one notification ("12 files were changed here and in
+  the cloud") with [One at a time] and [Keep both for all]. The other choices
+  give up a version, so they are only offered per file. Closing one of the
+  notifications that follow "One at a time" also leaves the remaining files.
+- After a restart, waiting files are asked about again.
+- Reminders (not implemented yet): once a day while anything is waiting. Never
+  one per poll.
 
 Text files that merge cleanly are still merged without asking when
 `text_conflict_strategy = "merge"`.
@@ -376,16 +381,34 @@ A file that was already waiting keeps waiting if you set `on_conflict` back to
 ### Notifications
 
 `notify-send --action` (libnotify 0.7.10 or later) prints the chosen action
-and waits, so each question needs a background task that ends with the
-daemon. Without action support, show a plain notification that names the tray
-and the CLI.
+and waits until the notification is closed (`sync/notification.rs`). Older
+versions and desktops without buttons show the same text, which names the CLI.
+If there is no desktop yet, the daemon tries again after 30 seconds, then less
+and less often, up to an hour.
+
+Each mount has one open question at a time (`sync/questions.rs`), because GNOME
+drops notifications when an app has more than three. Conflicts that come in
+while it is open replace it with one about all of them, after 3 seconds.
+
+A notification can be answered hours later, when it is no longer true:
+
+- It is withdrawn when its files are settled in another way or the cloud version
+  changes.
+- An answer is carried out only for the same conflict and the same cloud version
+  as shown. "Keep cloud" also requires that the file wasn't edited since. Otherwise
+  nothing is changed, the user is told why, and asked again.
+
+When the service stops, its notification can stay on the screen. Its buttons then
+do nothing.
 
 ### Order of work
 
 1. ~~State table, rules above, IPC request, CLI `resolve`; opt-in through
    `on_conflict = "ask"`.~~ Done in 0.15.0.
-2. Notification buttons, grouping and reminders.
+2. ~~Notification buttons and grouping.~~ Done in 0.16.0. Reminders
+   (`conflict_reminder`) are still to do.
 3. Tray and dashboard lists with the same four choices.
 4. Make `ask` the default.
 
-The `ask_*` and `merge_*` scenarios in `tests/transfer-lab` test the first step.
+The `ask_*`, `merge_*` and `notification_*` scenarios in `tests/transfer-lab` test
+what is done.
