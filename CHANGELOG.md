@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [0.15.0] - not released yet
+## [0.15.0] - 2027-01-01
 
 ### Added
 

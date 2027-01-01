@@ -115,7 +115,7 @@ DESTDIR=%{buildroot} cmake --install contrib/file-managers/dolphin/overlay-plugi
 %{_libdir}/qt6/plugins/kf6/overlayicon/stratosyncoverlay.so
 
 %changelog
-* Thu Dec 31 2026 Dale McBane <noreply@example.com> - 0.15.0-1
+* Fri Jan 01 2027 Dale McBane <noreply@example.com> - 0.15.0-1
 - Update to 0.15.0; see CHANGELOG.md for details.
 
 * Thu Dec 31 2026 Dale McBane <noreply@example.com> - 0.14.0-1
