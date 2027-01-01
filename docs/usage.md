@@ -157,8 +157,9 @@ uploaded over the cloud version until you decide. Meanwhile:
   Delete it again to remove it everywhere.
 - If you rename it, your version becomes a new file and the cloud version comes
   back under the old name.
-- `--keep` is refused if the cloud version changed again since you were asked.
-  Look at the new version, then repeat it.
+- `--keep` applies to the cloud version that `stratosync conflicts` shows, so look
+  there first. If the cloud version changes, you're notified again. If the daemon
+  hadn't noticed the change yet, `--keep` is refused and shows the new version.
 
 If overlapping edits keep `merge` from finishing, it leaves the file alone, saves
 a draft with both versions and prints the commands to finish.

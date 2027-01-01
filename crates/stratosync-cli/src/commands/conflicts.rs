@@ -184,7 +184,7 @@ async fn ask_daemon(cfg: &Config, mount: &str, path: &str, keep: Keep, shown: Op
     let request = ResolveRequest { mount: mount.to_owned(), path: path.to_owned(), keep, shown };
     let answer = crate::ipc_client::request(&cfg.daemon.socket_path(),
         &IpcRequest { op: "resolve".into(), resolve: Some(request) }).await?;
-    Ok(answer.as_str().unwrap_or("Done.").to_owned())
+    Ok(answer.as_str().context("the daemon sent an answer this version doesn't understand")?.to_owned())
 }
 
 pub async fn resolve(config_path: &Path, path: &Path, keep: Keep) -> Result<()> {

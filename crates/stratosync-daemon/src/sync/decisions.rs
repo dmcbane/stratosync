@@ -191,7 +191,10 @@ impl Decisions {
     /// Nothing took a deleted or renamed file's name: show the cloud version.
     async fn bring_back(&self, c: &Conflict) -> Result<bool> {
         let there = stat(&self.backend, &c.path).await?;
+        // Not while a rename is giving that name to another file.
+        let hold = self.ops.hold().await;
         let done = self.db.restore_detached(c, there.as_ref()).await?;
+        drop(hold);
         self.forget(vec![(c.parent, None), (c.parent, Some(c.name.clone()))]).await?;
         Ok(done && there.is_some())
     }
@@ -416,6 +419,20 @@ mod tests {
         Env { d: Arc::new(d), mock, p: Progress::default(), dir }
     }
 
+    impl Decisions {
+        /// A file that is already uploaded, with the content "saved".
+        async fn dir_file(&self, name: &str) -> Inode {
+            let local = self.cache_dir.join(name);
+            std::fs::write(&local, b"saved").unwrap();
+            let m = self.backend.upload(&local, name, None).await.unwrap();
+            self.db.insert_file(&NewFileEntry {
+                mount_id: self.mount_id, parent: FUSE_ROOT_INODE, name: name.into(), remote_path: name.into(),
+                kind: FileKind::File, size: 5, mtime: m.mtime, etag: m.etag, status: SyncStatus::Cached,
+                cache_path: Some(local), cache_size: Some(5),
+            }).await.unwrap()
+        }
+    }
+
     impl Env {
         /// A file edited here ("mine") and in the cloud ("theirs!") that waits.
         async fn waiting(&mut self, name: &str) -> Inode {
@@ -607,6 +624,39 @@ mod tests {
         e.d.db.remove_remote_tree(f).await.unwrap(); // any report about it
         e.until(async |e| e.status(f).await == SyncStatus::Cached).await;
         e.no_copies_left().await;
+    }
+
+    /// The cloud version comes back in the middle of a save. Whichever is
+    /// first, the save must not end up as "synced" without being uploaded.
+    #[tokio::test]
+    async fn a_save_and_the_return_of_the_cloud_version_take_turns() {
+        let mut e = env().await;
+        let f = e.waiting("a.txt").await;
+        e.d.db.detach_conflict(f, true).await.unwrap();
+        let tmp = e.d.dir_file("tmp").await;
+        let c = e.d.db.detached_conflicts(e.d.mount_id, 0).await.unwrap().remove(0);
+
+        // The cloud version waits for its turn.
+        let hold = e.d.ops.hold().await;
+        assert!(tokio::time::timeout(Duration::from_millis(100), e.d.bring_back(&c)).await.is_err());
+        assert!(e.d.db.is_detached(FUSE_ROOT_INODE, "a.txt").await.unwrap());
+
+        // It is first: then the rename sees an ordinary file.
+        let d = Arc::clone(&e.d);
+        let rename = tokio::spawn(async move {
+            handle_rename(FUSE_ROOT_INODE, "tmp", FUSE_ROOT_INODE, "a.txt", d.mount_id, &d.db, &d.ops, &d.open, &d.cache_dir).await
+        });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let there = e.d.backend.stat("a.txt").await.unwrap();
+        assert!(e.d.db.restore_detached(&c, Some(&there)).await.unwrap());
+        drop(hold);
+        rename.await.unwrap().unwrap();
+        assert!(e.d.ops.settled("a.txt", Duration::from_secs(5)).await.unwrap());
+        assert!(!e.mock.paths().contains(&"tmp".to_string()));
+        assert_eq!(e.d.db.get_by_remote_path(e.d.mount_id, "a.txt").await.unwrap().unwrap().inode, tmp);
+        let got = e.dir.path().join("got");
+        e.d.backend.download("a.txt", &got).await.unwrap();
+        assert_eq!(std::fs::read(got).unwrap(), b"saved", "the save is not in the cloud");
     }
 
     #[tokio::test]

@@ -436,10 +436,14 @@ pub async fn handle_rename(
     let _lock = open.lock(entry.inode).await;
     let entry = db.get_by_inode(entry.inode).await.map_err(db_errno("rename"))?.ok_or(libc::ENOENT)?;
 
+    let _dest_lock = match &dest { Some(d) => Some(open.lock(d.inode).await), None => None };
+    // The cloud rename must not start before the local one is complete. This
+    // also keeps an undecided cloud version from coming back meanwhile.
+    let _hold = ops.hold().await;
+
     // Does the new name belong to a conflict the user has not decided? Then
     // this is a program saving a new version: it takes the conflict over, and
     // the cloud version there must stay. That needs the content locally.
-    let _dest_lock = match &dest { Some(d) => Some(open.lock(d.inode).await), None => None };
     let dest_waits = match &dest {
         Some(d) => db.conflict_of(d.inode).await.map_err(db_errno("rename"))?.is_some(),
         None => false,
@@ -447,9 +451,6 @@ pub async fn handle_rename(
     let name_waits = dest_waits || db.is_detached(new_parent, new_name).await.map_err(db_errno("rename"))?;
     let local = entry.status.has_local_data() && entry.cache_path.is_some();
     if name_waits && (is_dir || !local) { return Err(libc::EBUSY); }
-
-    // The cloud rename must not start before the local one is complete.
-    let _hold = ops.hold().await;
 
     // If the cloud has (or is about to have) this file, rename it there;
     // that also replaces the destination. Otherwise the coming upload to
