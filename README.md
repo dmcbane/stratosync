@@ -5,17 +5,17 @@
 > [!WARNING]
 > **Stratosync is below version 1.0, so expect beta quality.** Keep a separate backup of anything you can't replace. Before you try it:
 >
-> - **0.14.0 and 0.15.0 change a lot of the sync code.** They have passed their automatic tests, but have had very little everyday use yet. Large
+> - **0.14.0 to 0.16.0 change a lot of the sync code.** They have passed their automatic tests, but have had very little everyday use yet. Large
 >   transfers and changes made on other devices were also tested on a real Google Drive account, with 0.14.0. On OneDrive, listing was checked on a real account, but picking up
 >   renames and deletions made on other devices has only automatic tests.
-> - **0.15.0 has only been tried with Google Drive and a personal OneDrive.** Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and
+> - **0.16.0 has only been tried with Google Drive and a personal OneDrive.** Dropbox, S3, Nextcloud, SFTP, OneDrive for Business, SharePoint and
 >   Google shared drives should work, but we haven't tried this version with them.
-> - **0.15.0 has only been run on an Ubuntu-based x86_64 system.** We haven't tried its ARM64 builds, or its Fedora and Arch packages.
+> - **0.16.0 has only been run on an Ubuntu-based x86_64 system.** We haven't tried its ARM64 builds, or its Fedora and Arch packages.
 > - **Up to 0.14.0, resolving a conflict can delete your version.** After a conflict, the file has the cloud version and yours is in the `.conflict.` copy
 >   next to it. `stratosync conflicts keep-local`, `merge` and the same choices in file manager menus use the wrong one, then delete the copy. Update to
 >   0.15.0 before you use them.
-> - **Deciding conflicts yourself is new in 0.15.0**, and the buttons in its notifications in 0.16.0. It's off unless you set `on_conflict = "ask"`, and has
->   hardly been used outside automatic tests.
+> - **Deciding conflicts yourself is new in 0.15.0**, and the buttons in its notifications in 0.16.0. It's off unless you set `on_conflict = "ask"`. The
+>   buttons were tried on one GNOME desktop, with small test conflicts on Google Drive. Several conflicts at once and other desktops have only automatic tests.
 > - **The first start can take a while.** Each drive is listed in full once: about an hour for 300,000 files. You can use your files meanwhile, but changes
 >   made on other devices don't show up until it's done, and a restart begins the listing again.
 > - **Google Drive allows several files with the same name in one folder.** Stratosync shows only one of them. The others stay safe in the cloud.
