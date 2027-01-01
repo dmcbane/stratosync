@@ -18,6 +18,9 @@ use super::notification::{clean, Answer, Question};
 
 /// Conflicts often come in groups; wait for the rest.
 const GATHER: Duration = Duration::from_millis(if cfg!(test) { 150 } else { 3000 });
+/// How long an open notification is left alone when more files come in. Uploads
+/// find conflicts one after the other, and each replacement pops up again.
+const LEAVE_OPEN: Duration = Duration::from_millis(if cfg!(test) { 1200 } else { 30_000 });
 /// Pause if there is no desktop yet. Doubles up to an hour.
 const NO_DESKTOP: Duration = Duration::from_millis(if cfg!(test) { 100 } else { 30_000 });
 
@@ -32,8 +35,13 @@ pub struct Questions {
     on_screen:  usize,
     open:       Option<Pin<Box<dyn Future<Output = Answer> + Send>>>,
     one_by_one: bool,
+    /// How many it mentions, as in "also the other 3".
+    announced:  usize,
+    shown_at:   Option<Instant>,
     /// Show a new notification then.
     show_at:    Option<Instant>,
+    /// Since when there are files the user doesn't know about.
+    gathering:  Option<Instant>,
     no_desktop: Option<Duration>,
 }
 
@@ -53,33 +61,61 @@ impl Questions {
         answer
     }
 
-    fn show_by(&mut self, at: Instant) { self.show_at = Some(self.show_at.map_or(at, |t| t.min(at))); }
+    /// Show one soon, but give others the chance to join.
+    fn gather(&mut self) {
+        let now = Instant::now();
+        let first = *self.gathering.get_or_insert(now);
+        let mut at = (now + GATHER).min(first + GATHER * 3);
+        if let (Some(_), Some(shown)) = (&self.open, self.shown_at) { at = at.max(shown + LEAVE_OPEN); }
+        self.show_at = Some(at);
+    }
 
     pub fn update(&mut self, d: &Decisions, news: &News) {
+        let mut outdated = false;
+        let (mut on_screen, mut announced) = (0, 0);
+        let mut list = Vec::new();
+        for (i, c) in std::mem::take(&mut self.list).into_iter().enumerate() {
+            // Settled in another way, or gone. One without a file may be in the
+            // middle of a save, so it still counts.
+            let Some(now) = news.waiting.iter().find(|w| same(w, &c)) else { continue };
+            if i < self.announced { announced += 1; }
+            if i < self.on_screen {
+                on_screen += 1;
+                // Don't let the user answer something that is out of date.
+                outdated |= !same_cloud_version(now, &c);
+                list.push(c); // As shown: the answer is for that.
+            } else { list.push(now.clone()); }
+        }
+        let finished = self.on_screen > 0 && on_screen == 0;
+        (self.list, self.on_screen, self.announced) = (list, on_screen, announced);
         for c in &news.new {
             match self.list.iter().position(|old| same(old, c)) {
-                Some(i) => {
-                    // What the user sees is out of date: don't let them answer that.
-                    if i < self.on_screen { self.withdraw(); }
-                    self.list[i] = c.clone();
+                Some(i) if i < self.on_screen => outdated = true,
+                Some(_) => {}
+                None => {
+                    self.list.push(c.clone());
+                    // While going through them, it simply comes last.
+                    if !(self.one_by_one && self.open.is_some()) { self.gather(); }
                 }
-                None => self.list.push(c.clone()),
             }
-            self.show_by(Instant::now() + GATHER);
         }
-        // Settled in another way, or the file is gone.
-        let waits = |c: &Conflict| news.waiting.iter().any(|w| w.inode.is_some() && same(w, c));
-        let still = self.list[..self.on_screen].iter().filter(|c| waits(c)).count();
-        self.list.retain(waits);
-        if self.on_screen > 0 && still == 0 {
+        if outdated {
             self.withdraw();
-            if !self.list.is_empty() { self.show_by(Instant::now()); }
-        } else { self.on_screen = still; }
-        if self.list.is_empty() { self.show_at = None; self.one_by_one = false; }
+            for c in &mut self.list {
+                if let Some(now) = news.waiting.iter().find(|w| same(w, c)) { *c = now.clone(); }
+            }
+            self.gather();
+        }
+        if finished { self.withdraw(); self.show_at = Some(Instant::now()); }
+        if self.list.is_empty() {
+            (self.show_at, self.gathering, self.one_by_one) = (None, None, false);
+        }
 
         if self.show_at.is_some_and(|t| t <= Instant::now()) {
             self.withdraw();
-            self.show_at = None;
+            (self.show_at, self.gathering) = (None, None);
+            self.shown_at = Some(Instant::now());
+            self.announced = self.list.len();
             self.on_screen = if self.one_by_one { 1 } else { self.list.len() };
             let q = question(&self.list[..self.on_screen], self.list.len(), d);
             self.open = Some((d.ask)(q));
@@ -90,7 +126,8 @@ impl Questions {
 
     pub fn take(&mut self, d: &Arc<Decisions>, answer: Answer) {
         let asked: Vec<_> = self.list.drain(..self.on_screen).collect();
-        self.on_screen = 0;
+        let also_announced = self.announced - self.on_screen;
+        (self.on_screen, self.announced) = (0, 0);
         if !matches!(answer, Answer::NotShown(_)) { self.no_desktop = None; }
         let keep = match &answer {
             Answer::Button(b) => match b.as_str() {
@@ -100,12 +137,16 @@ impl Questions {
                 _ => {
                     self.list.splice(0..0, asked);
                     self.one_by_one = true;
-                    return self.show_by(Instant::now());
+                    self.show_at = Some(Instant::now());
+                    return;
                 }
             },
             Answer::Closed => {
-                // While going through them one by one: leave the rest as well.
-                if self.one_by_one { self.list.clear(); self.show_at = None; self.one_by_one = false; }
+                // While going through them one by one: leave the rest as well,
+                // but not files that came in since.
+                self.list.drain(..also_announced);
+                self.one_by_one = false;
+                if !self.list.is_empty() { self.gather(); }
                 return;
             }
             Answer::NotShown(why) => {
@@ -117,7 +158,9 @@ impl Questions {
                 return;
             }
         };
-        if self.one_by_one && !self.list.is_empty() { self.show_by(Instant::now()); }
+        if !self.list.is_empty() {
+            if self.one_by_one { self.show_at = Some(Instant::now()); } else { self.gather(); }
+        }
         // Copying can take long; others must not wait for it.
         let d = Arc::clone(d);
         tokio::spawn(async move { d.carry_out(asked, keep).await });
@@ -200,7 +243,7 @@ pub fn question(asked: &[Conflict], total: usize, d: &Decisions) -> Question {
 
 #[cfg(test)]
 mod tests {
-    use super::super::decisions::tests::{env, Env};
+    use super::super::decisions::{tests::{env, Env}, Progress};
     use super::*;
     use stratosync_core::types::Inode;
 
@@ -342,5 +385,82 @@ mod tests {
         e.question(5).await;
         e.button("cloud");
         e.eventually("settled", async |e| e.conflict(f).await.is_none()).await;
+    }
+
+    /// Programs save by deleting and creating, too.
+    #[tokio::test]
+    async fn a_save_does_not_cancel_the_question() {
+        let mut e = env().await;
+        e.waiting("a.txt").await;
+        e.start();
+        e.question(0).await;
+        e.unlink("a.txt").await;
+        tokio::time::sleep(GATHER).await;
+        let f = e.create("a.txt", b"saved").await;
+        tokio::time::sleep(GATHER).await;
+        assert!(!e.withdrawn(0));
+        e.button("mine");
+        e.eventually("uploaded", async |e| e.cloud("a.txt").await.unwrap() == b"saved").await;
+        assert!(e.conflict(f).await.is_none());
+        // Really deleted: nothing to ask any more.
+        let g = e.waiting("b.txt").await;
+        e.d.db.conflict_ask_again(e.conflict(g).await.unwrap().id).await.unwrap();
+        e.question(1).await;
+        e.unlink("b.txt").await;
+        e.age_detached().await;
+        e.eventually("withdrawn", async |e| e.withdrawn(1)).await;
+    }
+
+    #[tokio::test]
+    async fn closing_covers_only_what_was_announced() {
+        let mut e = env().await;
+        for n in ["a", "b"] { e.waiting(n).await; }
+        e.start();
+        e.question(0).await;
+        e.button("each");
+        assert!(e.question(1).await.body.contains("also the other 1"));
+        let c = e.waiting("c").await;
+        e.d.db.conflict_ask_again(e.conflict(c).await.unwrap().id).await.unwrap();
+        tokio::time::sleep(GATHER * 2).await;
+        assert!(!e.withdrawn(1), "going through them must not be interrupted");
+        e.press(Answer::Closed);
+        let q = e.question(2).await;
+        assert!(q.title.starts_with("c ") && !q.body.contains("also"), "{q:?}");
+        e.press(Answer::Closed);
+        e.no_more_than(3).await;
+    }
+
+    /// Uploads find conflicts one after the other.
+    #[tokio::test]
+    async fn a_slow_burst_does_not_pop_up_again_and_again() {
+        let mut e = env().await;
+        let mut ids = Vec::new();
+        for i in 0..12 { let f = e.waiting(&format!("f{i}")).await; ids.push(e.conflict(f).await.unwrap().id); }
+        for id in &ids { e.d.db.conflict_asked(*id).await.unwrap(); }
+        let (d, mut progress, mut q) = (Arc::clone(&e.d), Progress::default(), Questions::default());
+        // One every two thirds of the time we wait for more.
+        for id in &ids {
+            d.db.conflict_ask_again(*id).await.unwrap();
+            for _ in 0..4 {
+                let news = d.round(&mut progress).await.unwrap();
+                q.update(&d, &news);
+                tokio::time::sleep(GATHER / 6).await;
+            }
+        }
+        let shown = e.screen.lock().unwrap().len();
+        assert!((1..=2).contains(&shown), "{shown} notifications");
+        for _ in 0..40 {
+            let news = d.round(&mut progress).await.unwrap();
+            q.update(&d, &news);
+            tokio::time::sleep(GATHER / 6).await;
+        }
+        assert!(e.screen.lock().unwrap().last().unwrap().0.title.starts_with("12 files"));
+        // Seen and recorded by a refused command in a terminal.
+        let n = e.screen.lock().unwrap().len();
+        d.db.set_conflict_remote(ids[0], None).await.unwrap();
+        d.db.conflict_asked(ids[0]).await.unwrap();
+        let news = d.round(&mut progress).await.unwrap();
+        q.update(&d, &news);
+        assert!(e.withdrawn(n - 1));
     }
 }

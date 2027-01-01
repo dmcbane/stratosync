@@ -387,8 +387,9 @@ If there is no desktop yet, the daemon tries again after 30 seconds, then less
 and less often, up to an hour.
 
 Each mount has one open question at a time (`sync/questions.rs`), because GNOME
-drops notifications when an app has more than three. Conflicts that come in
-while it is open replace it with one about all of them, after 3 seconds.
+drops notifications when an app has more than three. The first one waits 3 to 9
+seconds for more files. Files that come in while it is open are added by replacing
+it, at most every 30 seconds, or come last when going through them one at a time.
 
 A notification can be answered hours later, when it is no longer true:
 

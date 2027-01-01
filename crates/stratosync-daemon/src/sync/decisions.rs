@@ -173,8 +173,6 @@ impl Decisions {
             }
         }
         let new: Vec<_> = waiting.iter().filter(|c| c.inode.is_some() && !c.asked).cloned().collect();
-        for c in &new { self.db.conflict_asked(c.id).await?; }
-
         for path in self.db.expired_copies(self.mount_id).await? {
             // Kept after all, as a conflict copy of its own.
             let deleted = if self.db.get_by_remote_path(self.mount_id, &path).await?.is_some() { Ok(()) }
@@ -187,6 +185,8 @@ impl Decisions {
                 }
             }
         }
+        // Last, as the user is not asked if anything above fails.
+        for c in &new { self.db.conflict_asked(c.id).await?; }
         Ok(News { messages, new, waiting })
     }
 
