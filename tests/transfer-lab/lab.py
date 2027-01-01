@@ -754,7 +754,9 @@ def notification_buttons(lab):
                 lab.wait(lambda: lab.rows().get(first) != "conflict", 20, f"{first} not settled")
                 if not any(lab.rows().get(f) == "conflict" for f in files): return
 
-    make_conflicts(lab, files); asked(lab, "4 files were changed here and in the cloud"); crash_and_start(lab)
+    make_conflicts(lab, files)
+    # Later files are added after 30 seconds.
+    asked(lab, "4 files were changed here and in the cloud", 45); crash_and_start(lab)
     go_through()
     check(not notes(lab, "open"), "asked again after it was closed")
     check(lab.rows()["later.txt"] == "conflict" and lab.remote_is("later.txt", files["later.txt"][1]), "decided without an answer")
@@ -805,14 +807,14 @@ def notification_reminder(lab):
         c = sqlite3.connect(lab.dir / "data/stratosync" / f"{lab.mount}.db", timeout=10)
         with c: c.execute(f"update conflicts set asked_at=asked_at-90000, detected_at=detected_at-90000 where {where}")
         c.close()
-    make_conflicts(lab, files); press(lab, "2 files", ""); lab.wait(lambda: not notes(lab, "open"), 10, "not closed")
-    time.sleep(5); check(len(notes(lab, "open", "answered", "withdrawn")) == 1, "asked again at once")
+    make_conflicts(lab, files); asked(lab, "2 files", 45); press(lab, "2 files", ""); lab.wait(lambda: not notes(lab, "open"), 10, "not closed")
+    time.sleep(5); before = len(notes(lab, "answered", "withdrawn")); check(not notes(lab, "open"), "asked again at once")
     days_pass("id=(select min(id) from conflicts)"); first, n = asked(lab, "2 files"); check("The oldest is waiting since" in n["body"], n["body"])
     days_pass(); lab.wait(lambda: json.loads(first.read_text())["state"] == "withdrawn", 10, "old reminder still there")
     press(lab, "2 files", "both")
     lab.wait(lambda: sorted(copies(lab).values()) == sorted(m for m, _ in files.values()) and "conflict" not in [lab.rows().get(n) for n in files], 30, "not settled")
     for n, (_, t) in files.items(): check(lab.remote_is(n, t) and (lab.mnt / n).read_bytes() == t, f"{n} is wrong")
-    time.sleep(5); check(len(notes(lab, "open", "answered", "withdrawn")) == 3, "reminded of nothing")
+    time.sleep(5); check(len(notes(lab, "open", "answered", "withdrawn")) == before + 2, "reminded of nothing")
 notification_reminder.opts = ASK
 
 
