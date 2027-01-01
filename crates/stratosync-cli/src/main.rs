@@ -4,6 +4,9 @@ use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::ArgValueCompleter;
 use tracing_subscriber::EnvFilter;
 
+// First, so that its macros apply to all the others.
+#[macro_use]
+mod output;
 mod commands;
 mod completions;
 mod config_io;
