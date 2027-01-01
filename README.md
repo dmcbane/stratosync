@@ -63,7 +63,7 @@ Linux has excellent cloud sync tools, but none that provide all three: **on-dema
 
 ## Status
 
-**Version 0.16.0.** Phases 1–6 are functionally complete; the encrypted cache is deferred to a later version. Below 1.0, expect beta quality: see the notice at the top. The daemon provides:
+**Version 0.17.0.** Phases 1–6 are functionally complete; the encrypted cache is deferred to a later version. Below 1.0, expect beta quality: see the notice at the top. The daemon provides:
 
 - On-demand FUSE3 filesystem with bidirectional sync
 - 3-way text merge for clean conflict resolution; `.conflict.*` siblings under `.stratosync-conflicts/` for everything else
