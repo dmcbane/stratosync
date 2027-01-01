@@ -4,7 +4,7 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
-## [0.17.0] - not released yet
+## [0.17.0] - 2027-01-01
 
 ### Added
 
@@ -13,6 +13,11 @@ All notable changes to this project will be documented in this file.
   wait. Set `conflict_reminder` in `[daemon.sync]` to another time, or to `"0"` for none.
 - Notifications about files that have waited for over an hour say since when.
 - Times in the config can be given in days, such as `"2d"`.
+
+### Fixed
+
+- `stratosync conflicts | head` and the like ended with a crash message. Commands that
+  print while they work, such as `conflicts resolve --all`, could stop halfway.
 
 ## [0.16.0] - 2027-01-01
 
