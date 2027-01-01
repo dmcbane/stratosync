@@ -311,10 +311,19 @@ pub async fn merge(config_path: &Path, path: &Path) -> Result<()> {
             let draft = save_draft(&default_data_dir().join("merges"), &v.mount.name, v.file.inode, name, &marked)?;
             let keep = if v.waiting.is_some() { "mine" } else { "cloud" };
             println!("Some edits overlap, so nothing was changed. A draft with both is here:");
-            println!("  {}", quoted(&draft));
-            println!("Edit it, copy it over the file, then finish:");
-            println!("  cp {} {}", quoted(&draft), quoted(&in_mount));
-            println!("  stratosync conflicts resolve {} --keep {keep}", quoted(&in_mount));
+            match (quoted(&draft), quoted(&in_mount)) {
+                (Some(from), Some(to)) => {
+                    println!("  {}", draft.display());
+                    println!("Edit it, copy it over the file, then finish:");
+                    println!("  cp {from} {to}");
+                    println!("  stratosync conflicts resolve {to} --keep {keep}");
+                }
+                _ => {
+                    println!("  {draft:?}");
+                    println!("Edit it, copy it over the file, then resolve the file with --keep {keep}.");
+                    println!("(The name has unusual characters, so there is no command to copy here.)");
+                }
+            }
         }
         MergeOutcome::Failed(reason) => anyhow::bail!("merge failed: {reason}"),
     }
@@ -334,15 +343,16 @@ fn save_draft(merges: &Path, mount: &str, inode: u64, name: &str, data: &[u8]) -
 }
 
 /// For a command the user is going to paste: file names come from the cloud.
-fn quoted(path: &Path) -> String {
-    let s = path.display().to_string();
-    if !s.chars().any(char::is_control) { return format!("'{}'", s.replace('\'', r"'\''")); }
-    let escaped: String = s.chars().map(|c| match c {
-        '\'' | '\\'          => format!("\\{c}"),
-        c if c.is_control()  => format!("\\u{:04x}", c as u32),
-        c                    => c.to_string(),
+/// Quotes and backslashes go outside the quoted parts, where sh, bash, zsh and
+/// fish agree on them. There is no common way to write control characters.
+fn quoted(path: &Path) -> Option<String> {
+    let s = path.to_str().filter(|s| !s.chars().any(char::is_control))?;
+    let inner: String = s.chars().map(|c| match c {
+        '\'' => r"'\''".to_owned(),
+        '\\' => r"'\\'".to_owned(),
+        c    => c.to_string(),
     }).collect();
-    format!("$'{escaped}'")
+    Some(format!("'{inner}'"))
 }
 
 pub async fn diff(config_path: &Path, path: &Path) -> Result<()> {
@@ -716,13 +726,17 @@ mod tests {
 
     #[test]
     fn printed_commands_are_safe_to_paste() {
-        for name in ["plain.txt", "it's; $(touch oops) `x`.txt", "two\nlines\u{1b}[2J'\\.txt", "é\u{9b}.txt"] {
-            let q = quoted(Path::new(name));
-            assert!(!q.chars().any(char::is_control), "{q}");
-            let out = std::process::Command::new("bash").env("LC_ALL", "C.UTF-8")
-                .args(["-c", &format!("printf %s {q}")]).output().unwrap();
-            assert_eq!(String::from_utf8(out.stdout).unwrap(), name);
+        for name in ["plain.txt", "it's; $(touch oops) `x`.txt", r"a\'; echo oops; '\\", r"end\", "é \"q\" !x"] {
+            let q = quoted(Path::new(name)).unwrap();
+            for shell in ["sh", "bash"] {
+                let out = std::process::Command::new(shell)
+                    .args(["-c", &format!("printf %s {q}")]).output().unwrap();
+                assert_eq!(String::from_utf8(out.stdout).unwrap(), name, "{shell}: {q}");
+            }
+            // fish also reads backslashes inside quotes: there must be none.
+            assert!(!q.replace(r"'\''", "").replace(r"'\\'", "").contains('\\'), "{q}");
         }
+        for name in ["two\nlines", "esc\u{1b}[2J", "c1\u{9b}"] { assert_eq!(quoted(Path::new(name)), None); }
     }
 
     #[test]
